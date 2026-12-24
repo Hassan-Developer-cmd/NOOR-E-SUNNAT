@@ -1,9 +1,7 @@
 import 'dart:async';
-import 'dart:convert';
 import 'package:cloud_firestore/cloud_firestore.dart';
 import 'package:firebase_auth/firebase_auth.dart';
 import 'package:flutter/foundation.dart';
-import 'package:http/http.dart' as http;
 import 'fcm_v1_service.dart';
 import '../core/models/event_model.dart';
 import '../core/models/masail_model.dart';
@@ -16,6 +14,34 @@ import 'auth_service.dart';
 
 class AdminService {
   static final _firestore = FirebaseFirestore.instance;
+  static final Map<String, int> _recentOutgoingNotifications = {};
+  static const int _outgoingDedupWindowMs = 15000;
+
+  static void clearOutgoingNotificationCache() {
+    _recentOutgoingNotifications.clear();
+  }
+
+  static bool shouldAllowOutgoingNotification({
+    required String target,
+    required String type,
+    required String title,
+    required String body,
+    String? eventId,
+  }) {
+    final cleanTitle = title.trim();
+    final cleanBody = body.trim();
+    if (cleanTitle.isEmpty || cleanBody.isEmpty) return false;
+
+    final now = DateTime.now().millisecondsSinceEpoch;
+    _recentOutgoingNotifications.removeWhere((_, ts) => now - ts > _outgoingDedupWindowMs);
+
+    final key = '${target.trim()}|${type.trim()}|$cleanTitle|$cleanBody|${eventId?.trim() ?? ''}';
+    if (_recentOutgoingNotifications.containsKey(key)) {
+      return false;
+    }
+    _recentOutgoingNotifications[key] = now;
+    return true;
+  }
 
   /// Guard: returns true only if the current user has is_admin == true.
   static Future<bool> isAdmin() async {
@@ -75,19 +101,22 @@ class AdminService {
         });
   }
 
-  /// Batch updates the arrangement order numbers of events in Firestore.
+  /// Batch updates the arrangement order numbers of events in Firestore (chunked <= 400).
   static Future<void> updateEventsOrder(List<EventModel> reorderedEvents) async {
-    final batch = _firestore.batch();
-    for (int i = 0; i < reorderedEvents.length; i++) {
-      final event = reorderedEvents[i];
-      final newOrder = i + 1; // 1-indexed arrangement numbering (#1, #2, #3...)
-      final docRef = _firestore.collection('events').doc(event.id);
-      batch.update(docRef, {
-        'order': newOrder,
-        'updated_at': FieldValue.serverTimestamp(),
-      });
+    const chunkSize = 400;
+    for (int i = 0; i < reorderedEvents.length; i += chunkSize) {
+      final batch = _firestore.batch();
+      final end = (i + chunkSize < reorderedEvents.length) ? i + chunkSize : reorderedEvents.length;
+      for (int j = i; j < end; j++) {
+        final event = reorderedEvents[j];
+        final docRef = _firestore.collection('events').doc(event.id);
+        batch.update(docRef, {
+          'order': j + 1, // 1-indexed arrangement numbering (#1, #2, #3...)
+          'updated_at': FieldValue.serverTimestamp(),
+        });
+      }
+      await batch.commit();
     }
-    await batch.commit();
     if (kDebugMode) {
       print('AdminService: Batch updated arrangement order for ${reorderedEvents.length} events.');
     }
@@ -137,62 +166,68 @@ class AdminService {
       'updated_at': FieldValue.serverTimestamp(),
     });
 
-    // Dispatch automated event creation notification
-    await sendNotification(
-      title: 'New Event Announced! 📢',
-      titleUr: 'نئے ایونٹ کا اعلان! 📢',
-      body: '${event.title} is ${event.status.toLowerCase() == 'coming soon' ? 'coming soon' : event.status}. Stay tuned!',
-      bodyUr: '${event.titleUr.isNotEmpty ? event.titleUr : event.title} جلد آ رہا ہے۔ باخبر رہیں!',
-      target: 'all_users',
-      type: 'event_announcement',
-      eventId: docRef.id,
-    );
+    // Dispatch automated event creation notification only when event has a valid title
+    if (event.title.trim().isNotEmpty) {
+      await sendNotification(
+        title: 'New Event Announced! 📢',
+        titleUr: 'نئے ایونٹ کا اعلان! 📢',
+        body: '${event.title.trim()} is ${event.status.toLowerCase() == 'coming soon' ? 'coming soon' : event.status}. Stay tuned!',
+        bodyUr: '${event.titleUr.trim().isNotEmpty ? event.titleUr.trim() : event.title.trim()} جلد آ رہا ہے۔ باخبر رہیں!',
+        target: 'all_users',
+        type: 'event_announcement',
+        eventId: docRef.id,
+      );
+    }
   }
 
 
-  /// Modifies event status directly with deduplicated status transition notification.
+  /// Modifies event status directly inside a transaction with deduplicated status transition notification.
   static Future<void> updateEventStatus(String eventId, String newStatus, {EventModel? currentEvent}) async {
-    EventModel? event = currentEvent;
-    if (event == null) {
-      final doc = await _firestore.collection('events').doc(eventId).get();
+    final docRef = _firestore.collection('events').doc(eventId);
+    EventModel? eventToNotify;
+    bool shouldNotify = false;
+
+    await _firestore.runTransaction((tx) async {
+      final doc = await tx.get(docRef);
       if (!doc.exists || doc.data() == null) return;
-      event = EventModel.fromMap(doc.id, doc.data()!);
-    }
 
-    final oldStatus = event.status;
-    final lastNotified = event.lastNotifiedStatus;
+      final event = EventModel.fromMap(doc.id, doc.data()!);
+      final oldStatus = event.status;
+      final lastNotified = event.lastNotifiedStatus;
 
-    // Deduplication check: only notify if status has truly transitioned to an unnotified state
-    final shouldNotify = newStatus.trim().toLowerCase() != oldStatus.trim().toLowerCase() &&
-        newStatus.trim().toLowerCase() != (lastNotified?.trim().toLowerCase() ?? '');
+      // Deduplication check: only notify if status has truly transitioned to an unnotified state
+      shouldNotify = newStatus.trim().toLowerCase() != oldStatus.trim().toLowerCase() &&
+          newStatus.trim().toLowerCase() != (lastNotified?.trim().toLowerCase() ?? '');
 
-    final updateData = <String, dynamic>{
-      'status': newStatus,
-      'updated_at': FieldValue.serverTimestamp(),
-      'status_history': FieldValue.arrayUnion([
-        {
-          'status': newStatus,
-          'previous_status': oldStatus,
-          'changed_at': Timestamp.now(),
-        }
-      ]),
-    };
+      final updateData = <String, dynamic>{
+        'status': newStatus,
+        'updated_at': FieldValue.serverTimestamp(),
+        'status_history': FieldValue.arrayUnion([
+          {
+            'status': newStatus,
+            'previous_status': oldStatus,
+            'changed_at': Timestamp.now(),
+          }
+        ]),
+      };
 
-    if (shouldNotify) {
-      updateData['last_notified_status'] = newStatus;
-      updateData['last_notification_sent_at'] = FieldValue.serverTimestamp();
-    }
+      if (shouldNotify) {
+        updateData['last_notified_status'] = newStatus;
+        updateData['last_notification_sent_at'] = FieldValue.serverTimestamp();
+        eventToNotify = event;
+      }
 
-    await _firestore.collection('events').doc(eventId).set(updateData, SetOptions(merge: true));
+      tx.set(docRef, updateData, SetOptions(merge: true));
+    });
 
-    // If status changed and hasn't been notified yet, dispatch tailored notification in background
-    if (shouldNotify) {
+    // If status changed and hasn't been notified yet, dispatch tailored notification once
+    if (shouldNotify && eventToNotify != null && eventToNotify!.title.trim().isNotEmpty) {
       unawaited(() async {
         try {
-          final title = _getNotificationTitleForStatus(event!.title, newStatus);
-          final titleUr = _getNotificationTitleUrForStatus(event.getTitle(true), newStatus);
-          final body = _getNotificationBodyForStatus(event.title, newStatus);
-          final bodyUr = _getNotificationBodyUrForStatus(event.getTitle(true), newStatus);
+          final title = _getNotificationTitleForStatus(eventToNotify!.title, newStatus);
+          final titleUr = _getNotificationTitleUrForStatus(eventToNotify!.getTitle(true), newStatus);
+          final body = _getNotificationBodyForStatus(eventToNotify!.title, newStatus);
+          final bodyUr = _getNotificationBodyUrForStatus(eventToNotify!.getTitle(true), newStatus);
 
           await sendNotification(
             title: title,
@@ -210,36 +245,27 @@ class AdminService {
     }
   }
 
-  /// Updates event document with deduplicated status checking and resilient merge.
+  /// Updates event document with deduplicated status checking.
+  /// Never resurrects a deleted event if the document no longer exists.
   static Future<void> updateEvent(String id, Map<String, dynamic> data) async {
-    try {
-      final doc = await _firestore.collection('events').doc(id).get();
-      if (!doc.exists || doc.data() == null) {
-        await _firestore.collection('events').doc(id).set({
-          ...data,
-          'updated_at': FieldValue.serverTimestamp(),
-        }, SetOptions(merge: true));
-        return;
-      }
-
-      final currentEvent = EventModel.fromMap(doc.id, doc.data()!);
-      final newStatus = data['status'] as String?;
-
-      if (newStatus != null && newStatus.trim().toLowerCase() != currentEvent.status.trim().toLowerCase()) {
-        await updateEventStatus(id, newStatus, currentEvent: currentEvent);
-      }
-
-      await _firestore.collection('events').doc(id).set({
-        ...data,
-        'updated_at': FieldValue.serverTimestamp(),
-      }, SetOptions(merge: true));
-    } catch (e) {
-      // Fallback write directly ensuring the update persists regardless of read failure
-      await _firestore.collection('events').doc(id).set({
-        ...data,
-        'updated_at': FieldValue.serverTimestamp(),
-      }, SetOptions(merge: true));
+    final docRef = _firestore.collection('events').doc(id);
+    final doc = await docRef.get();
+    if (!doc.exists || doc.data() == null) {
+      throw StateError('This event no longer exists (it may have been deleted).');
     }
+
+    final currentEvent = EventModel.fromMap(doc.id, doc.data()!);
+    final newStatus = data['status'] as String?;
+
+    if (newStatus != null &&
+        newStatus.trim().toLowerCase() != currentEvent.status.trim().toLowerCase()) {
+      await updateEventStatus(id, newStatus, currentEvent: currentEvent);
+    }
+
+    await docRef.update({
+      ...data,
+      'updated_at': FieldValue.serverTimestamp(),
+    });
   }
 
   static Future<void> deleteEvent(String id) async {
@@ -365,15 +391,19 @@ class AdminService {
 
   static Future<void> reorderMasail(List<String> orderedDocIds) async {
     if (orderedDocIds.isEmpty) return;
-    final batch = _firestore.batch();
-    for (int index = 0; index < orderedDocIds.length; index++) {
-      final docRef = _firestore.collection('masail_entries').doc(orderedDocIds[index]);
-      batch.update(docRef, {
-        'orderIndex': index,
-        'updated_at': FieldValue.serverTimestamp(),
-      });
+    const chunkSize = 400;
+    for (int i = 0; i < orderedDocIds.length; i += chunkSize) {
+      final batch = _firestore.batch();
+      final end = (i + chunkSize < orderedDocIds.length) ? i + chunkSize : orderedDocIds.length;
+      for (int j = i; j < end; j++) {
+        final docRef = _firestore.collection('masail_entries').doc(orderedDocIds[j]);
+        batch.update(docRef, {
+          'orderIndex': j,
+          'updated_at': FieldValue.serverTimestamp(),
+        });
+      }
+      await batch.commit();
     }
-    await batch.commit();
   }
 
   // ── Aqaid CRUD ──────────────────────────────────────────────
@@ -430,16 +460,20 @@ class AdminService {
 
   static Future<void> reorderAqaid(List<String> orderedDocIds) async {
     if (orderedDocIds.isEmpty) return;
-    final batch = _firestore.batch();
-    for (int index = 0; index < orderedDocIds.length; index++) {
-      final docRef = _firestore.collection('aqaid_entries').doc(orderedDocIds[index]);
-      batch.update(docRef, {
-        'orderIndex': index,
-        'order': index,
-        'updated_at': FieldValue.serverTimestamp(),
-      });
+    const chunkSize = 400;
+    for (int i = 0; i < orderedDocIds.length; i += chunkSize) {
+      final batch = _firestore.batch();
+      final end = (i + chunkSize < orderedDocIds.length) ? i + chunkSize : orderedDocIds.length;
+      for (int j = i; j < end; j++) {
+        final docRef = _firestore.collection('aqaid_entries').doc(orderedDocIds[j]);
+        batch.update(docRef, {
+          'orderIndex': j,
+          'order': j,
+          'updated_at': FieldValue.serverTimestamp(),
+        });
+      }
+      await batch.commit();
     }
-    await batch.commit();
   }
 
   // ── Daily Hadith / Ayat CRUD ────────────────────────────────
@@ -453,8 +487,8 @@ class AdminService {
           .map((doc) => DailyContentModel.fromMap(doc.id, doc.data()))
           .toList();
       list.sort((a, b) {
-        final aTime = a.createdAt ?? a.scheduledDate ?? DateTime.fromMillisecondsSinceEpoch(0);
-        final bTime = b.createdAt ?? b.scheduledDate ?? DateTime.fromMillisecondsSinceEpoch(0);
+        final aTime = a.updatedAt ?? a.createdAt ?? a.scheduledDate ?? DateTime.fromMillisecondsSinceEpoch(0);
+        final bTime = b.updatedAt ?? b.createdAt ?? b.scheduledDate ?? DateTime.fromMillisecondsSinceEpoch(0);
         return bTime.compareTo(aTime);
       });
       return list;
@@ -462,14 +496,30 @@ class AdminService {
   }
 
   static Future<void> addDailyContent(DailyContentModel item) async {
-    await _firestore.collection('daily_content').add(item.toMap());
+    final normalizedType = (item.type.toLowerCase() == 'topic_of_the_day' ||
+            item.type.toLowerCase() == 'topic')
+        ? 'topicOfTheDay'
+        : item.type;
+    final payload = item.copyWith(type: normalizedType).toMap();
+    payload['is_topic_of_the_day'] = normalizedType == 'topicOfTheDay';
+    payload['created_at'] = FieldValue.serverTimestamp();
+    payload['updated_at'] = FieldValue.serverTimestamp();
+    await _firestore.collection('daily_content').add(payload);
   }
 
   static Future<void> updateDailyContent(String id, Map<String, dynamic> data) async {
-    await _firestore.collection('daily_content').doc(id).update({
-      ...data,
-      'updated_at': FieldValue.serverTimestamp(),
-    });
+    final normalizedData = Map<String, dynamic>.from(data);
+    final rawType = (normalizedData['type'] as String?)?.trim();
+    if (rawType != null && rawType.isNotEmpty) {
+      final normalizedType = (rawType.toLowerCase() == 'topic_of_the_day' ||
+              rawType.toLowerCase() == 'topic')
+          ? 'topicOfTheDay'
+          : rawType;
+      normalizedData['type'] = normalizedType;
+      normalizedData['is_topic_of_the_day'] = normalizedType == 'topicOfTheDay';
+    }
+    normalizedData['updated_at'] = FieldValue.serverTimestamp();
+    await _firestore.collection('daily_content').doc(id).update(normalizedData);
   }
 
   static Future<void> deleteDailyContent(String id) async {
@@ -522,6 +572,20 @@ class AdminService {
     }, SetOptions(merge: true));
   }
 
+  static String _routeForNotificationType(String type) {
+    switch (type) {
+      case 'event':
+      case 'event_announcement':
+      case 'event_update':
+        return '/events';
+      case 'question_answered':
+      case 'question_received':
+        return '/qna';
+      default:
+        return '/home';
+    }
+  }
+
   static Future<String> sendNotification({
     required String title,
     required String body,
@@ -533,36 +597,58 @@ class AdminService {
   }) async {
     final cleanTitle = title.trim();
     final cleanBody = body.trim();
+    if (cleanTitle.isEmpty || cleanBody.isEmpty) {
+      if (kDebugMode) print('AdminService.sendNotification skipped: empty title or body.');
+      return 'empty_ignored';
+    }
+
+    final cleanTarget = target.trim().isEmpty ? 'all_users' : target.trim();
+    if (!shouldAllowOutgoingNotification(
+      target: cleanTarget,
+      type: type,
+      title: cleanTitle,
+      body: cleanBody,
+      eventId: eventId,
+    )) {
+      if (kDebugMode) print('AdminService.sendNotification suppressed rapid duplicate.');
+      return 'duplicate_ignored';
+    }
+
     final cleanTitleUr = (titleUr != null && titleUr.trim().isNotEmpty) ? titleUr.trim() : cleanTitle;
     final cleanBodyUr = (bodyUr != null && bodyUr.trim().isNotEmpty) ? bodyUr.trim() : cleanBody;
+    final route = _routeForNotificationType(type);
 
     final data = <String, dynamic>{
       'title': cleanTitle,
       'title_ur': cleanTitleUr,
       'body': cleanBody,
       'body_ur': cleanBodyUr,
-      'target': target,
+      'target': cleanTarget,
       'type': type,
+      // Prevent Cloud Function triggers (if deployed) from sending a second copy.
+      'fcm_dispatched': true,
+      'dispatch_source': 'client_fcm_v1',
+      'status': 'sending',
       'sent_at': FieldValue.serverTimestamp(),
     };
     if (eventId != null && eventId.isNotEmpty) {
       data['event_id'] = eventId;
     }
 
-    // 1. Write to Firestore notifications collection (for in-app notification center)
+    // 1. Write single record to Firestore notifications collection (for in-app notification center)
     final docRef = await _firestore.collection('notifications').add(data);
 
     String fcmResult = 'saved_to_database';
 
-    // 2. Direct FCM v1 HTTP API Dispatch (Service Account + OAuth2 Bearer Token)
+    // 2. Single authoritative FCM v1 dispatch (FcmV1Service handles safe fallback internally)
     try {
       final v1Sent = await FcmV1Service.sendBroadcast(
         title: cleanTitle,
         body: cleanBody,
-        topic: target,
+        topic: cleanTarget,
         type: type,
         id: docRef.id,
-        route: '/home',
+        route: route,
         eventId: eventId,
       );
       if (v1Sent) {
@@ -572,71 +658,11 @@ class AdminService {
       if (kDebugMode) print('AdminService FCM v1 dispatch error: $e');
     }
 
-    // 3. Direct FCM Legacy REST API Trigger (Fallback if server key is configured)
-    final serverKey = await getFcmServerKey();
-    if (serverKey != null && serverKey.isNotEmpty && fcmResult != 'fcm_v1_success') {
-      try {
-        final fcmUrl = Uri.parse('https://fcm.googleapis.com/fcm/send');
-        final fcmRes = await http.post(
-          fcmUrl,
-          headers: {
-            'Content-Type': 'application/json',
-            'Authorization': 'key=$serverKey',
-          },
-          body: jsonEncode({
-            'to': '/topics/$target',
-            'priority': 'high',
-            'notification': {
-              'title': cleanTitle,
-              'body': cleanBody,
-              'sound': 'default',
-              'android_channel_id': 'high_importance_channel',
-            },
-            'data': {
-              'click_action': 'FLUTTER_NOTIFICATION_CLICK',
-              'id': docRef.id,
-              'type': type,
-              'title': cleanTitle,
-              'body': cleanBody,
-              'route': '/home',
-              'eventId': eventId ?? '',
-            },
-          }),
-        );
-        if (kDebugMode) {
-          print('Direct FCM REST response: ${fcmRes.statusCode} ${fcmRes.body}');
-        }
-        if (fcmRes.statusCode == 200) {
-          fcmResult = 'fcm_sent_success';
-        }
-      } catch (e) {
-        if (kDebugMode) print('Direct FCM REST error: $e');
-      }
-    }
-
-    // 4. Cloud Function HTTP Endpoint Trigger (Fallback only if direct FCM dispatch did not succeed)
-    if (fcmResult != 'fcm_v1_success' && fcmResult != 'fcm_sent_success') {
-      try {
-        final url = Uri.parse(
-          'https://us-central1-islamic-app-ed1ed.cloudfunctions.net/sendFCMBroadcastHttp',
-        );
-        final cfRes = await http.post(
-          url,
-          headers: {'Content-Type': 'application/json'},
-          body: jsonEncode({
-            'title': cleanTitle,
-            'body': cleanBody,
-            'target': target,
-            'type': type,
-            'id': docRef.id,
-            'eventId': eventId ?? '',
-          }),
-        );
-        if (cfRes.statusCode == 200) {
-          fcmResult = 'fcm_cf_success';
-        }
-      } catch (_) {}
-    }
+    try {
+      await docRef.update({
+        'status': fcmResult == 'fcm_v1_success' ? 'delivered' : 'saved_only',
+      });
+    } catch (_) {}
 
     return fcmResult;
   }
@@ -647,11 +673,15 @@ class AdminService {
 
   static Future<void> clearAllNotifications() async {
     final snap = await _firestore.collection('notifications').get();
-    final batch = _firestore.batch();
-    for (var doc in snap.docs) {
-      batch.delete(doc.reference);
+    const chunkSize = 400;
+    for (int i = 0; i < snap.docs.length; i += chunkSize) {
+      final batch = _firestore.batch();
+      final end = (i + chunkSize < snap.docs.length) ? i + chunkSize : snap.docs.length;
+      for (int j = i; j < end; j++) {
+        batch.delete(snap.docs[j].reference);
+      }
+      await batch.commit();
     }
-    await batch.commit();
   }
 
 
@@ -685,138 +715,120 @@ class AdminService {
         .map((snap) => snap.docs.length);
   }
 
-  /// Answers a question and automatically dispatches a targeted 1-to-1 notification to the author.
-  static Future<void> answerQuestion({
+  /// Answers a question and atomically dispatches a single targeted 1-to-1 notification
+  /// only when transitioning from unanswered -> Answered.
+  static Future<bool> answerQuestion({
     required String questionId,
     required String answer,
     bool isPublic = false,
     required String answeredBy,
   }) async {
-    final doc = await _firestore.collection('user_questions').doc(questionId).get();
-    if (!doc.exists || doc.data() == null) return;
+    final cleanAnswer = answer.trim();
+    if (cleanAnswer.isEmpty) return false;
 
-    final question = QuestionModel.fromMap(doc.id, doc.data()!);
+    final questionRef = _firestore.collection('user_questions').doc(questionId);
+    QuestionModel? question;
+    bool shouldNotify = false;
 
-    await _firestore.collection('user_questions').doc(questionId).update({
-      'status': 'Answered',
-      'answer': answer.trim(),
-      'answered_by': answeredBy,
-      'answered_at': FieldValue.serverTimestamp(),
-      'updated_at': FieldValue.serverTimestamp(),
-      'is_public': isPublic,
+    await _firestore.runTransaction((tx) async {
+      final doc = await tx.get(questionRef);
+      if (!doc.exists || doc.data() == null) return;
+
+      final data = doc.data()!;
+      final parsed = QuestionModel.fromMap(doc.id, data);
+      question = parsed;
+
+      final alreadyNotified = data['answer_notification_sent'] == true;
+      final canTargetUser = parsed.userId.isNotEmpty && parsed.userId != 'guest';
+      shouldNotify = !parsed.isAnswered && !alreadyNotified && canTargetUser;
+
+      final updateMap = <String, dynamic>{
+        'status': 'Answered',
+        'answer': cleanAnswer,
+        'answered_by': answeredBy,
+        'answered_at': FieldValue.serverTimestamp(),
+        'updated_at': FieldValue.serverTimestamp(),
+        'is_public': isPublic,
+      };
+      if (shouldNotify) {
+        updateMap['answer_notification_sent'] = true;
+      }
+
+      tx.update(questionRef, updateMap);
     });
 
-    // Automated targeted 1-to-1 notification strictly to the author
+    if (question == null || !shouldNotify) {
+      return false;
+    }
+
+    // Automated targeted 1-to-1 notification strictly once to the author
     try {
-      if (question.userId.isNotEmpty && question.userId != 'guest') {
-        final notifData = <String, dynamic>{
-          'title': 'آپ کے سوال کا جواب دے دیا گیا ہے / Question Answered',
-          'title_ur': 'آپ کے سوال کا جواب دے دیا گیا ہے! ✍️',
-          'title_en': 'Your Question Has Been Answered! ✍️',
-          'body': 'علمائے کرام نے آپ کے سوال کا جواب فراہم کر دیا ہے۔ دیکھنے کے لیے ٹیپ کریں۔',
-          'body_ur': 'علمائے کرام نے آپ کے سوال کا جواب فراہم کر دیا ہے۔ دیکھنے کے لیے ٹیپ کریں۔',
-          'body_en': 'Admin has responded to your question regarding ${question.category}. Tap to view.',
-          'target': question.userId,
-          'user_id': question.userId,
-          'type': 'question_answered',
-          'question_id': questionId,
-          'sent_at': FieldValue.serverTimestamp(),
-        };
+      const notifTitle = 'آپ کے سوال کا جواب دے دیا گیا ہے / Question Answered';
+      const notifBody = 'علمائے کرام نے آپ کے سوال کا جواب فراہم کر دیا ہے۔ دیکھنے کے لیے ٹیپ کریں۔';
 
-        if (question.fcmToken != null && question.fcmToken!.isNotEmpty) {
-          notifData['fcm_token'] = question.fcmToken;
-          notifData['token'] = question.fcmToken;
-        }
+      final notifData = <String, dynamic>{
+        'title': notifTitle,
+        'title_ur': 'آپ کے سوال کا جواب دے دیا گیا ہے! ✍️',
+        'title_en': 'Your Question Has Been Answered! ✍️',
+        'body': notifBody,
+        'body_ur': notifBody,
+        'body_en': 'Admin has responded to your question regarding ${question!.category}. Tap to view.',
+        'target': question!.userId,
+        'user_id': question!.userId,
+        'type': 'question_answered',
+        'question_id': questionId,
+        // Prevent Cloud Function triggers (if deployed) from sending a second copy.
+        'fcm_dispatched': true,
+        'dispatch_source': 'client_fcm_v1',
+        'status': 'sending',
+        'sent_at': FieldValue.serverTimestamp(),
+      };
 
-        await _firestore.collection('notifications').add(notifData);
-
-        // Direct targeted 1-to-1 FCM v1 push notification
-        bool v1Sent = false;
-        if (question.fcmToken != null && question.fcmToken!.isNotEmpty) {
-          try {
-            v1Sent = await FcmV1Service.sendToToken(
-              fcmToken: question.fcmToken!,
-              title: 'آپ کے سوال کا جواب دے دیا گیا ہے / Question Answered',
-              body: 'علمائے کرام نے آپ کے سوال کا جواب فراہم کر دیا ہے۔ دیکھنے کے لیے ٹیپ کریں۔',
-              type: 'question_answered',
-              questionId: questionId,
-            );
-          } catch (_) {}
-        } else {
-          try {
-            v1Sent = await FcmV1Service.sendBroadcast(
-              topic: 'user_${question.userId}',
-              title: 'آپ کے سوال کا جواب دے دیا گیا ہے / Question Answered',
-              body: 'علمائے کرام نے آپ کے سوال کا جواب فراہم کر دیا ہے۔ دیکھنے کے لیے ٹیپ کریں۔',
-              type: 'question_answered',
-              questionId: questionId,
-            );
-          } catch (_) {}
-        }
-
-        // Direct 1-to-1 FCM Legacy REST Dispatch (Fallback if v1 not sent and server key configured)
-        bool legacySent = false;
-        if (!v1Sent) {
-          final serverKey = await getFcmServerKey();
-          if (serverKey != null && serverKey.isNotEmpty) {
-            try {
-              final targetRecipient = (question.fcmToken != null && question.fcmToken!.isNotEmpty)
-                  ? question.fcmToken!
-                  : '/topics/user_${question.userId}';
-
-              final resp = await http.post(
-                Uri.parse('https://fcm.googleapis.com/fcm/send'),
-                headers: {
-                  'Content-Type': 'application/json',
-                  'Authorization': 'key=$serverKey',
-                },
-                body: jsonEncode({
-                  'to': targetRecipient,
-                  'priority': 'high',
-                  'notification': {
-                    'title': 'آپ کے سوال کا جواب دے دیا گیا ہے / Question Answered',
-                    'body': 'علمائے کرام نے آپ کے سوال کا جواب فراہم کر دیا ہے۔ دیکھنے کے لیے ٹیپ کریں۔',
-                    'sound': 'default',
-                    'android_channel_id': 'high_importance_channel',
-                  },
-                  'data': {
-                    'click_action': 'FLUTTER_NOTIFICATION_CLICK',
-                    'type': 'question_answered',
-                    'route': '/qna',
-                    'questionId': questionId,
-                  },
-                }),
-              );
-              if (resp.statusCode == 200) {
-                legacySent = true;
-              }
-            } catch (_) {}
-          }
-        }
-
-        // Direct 1-to-1 FCM HTTP Bridge Trigger (Fallback only if neither v1 nor legacy succeeded)
-        if (!v1Sent && !legacySent) {
-          try {
-            final url = Uri.parse(
-              'https://us-central1-islamic-app-ed1ed.cloudfunctions.net/sendFCMBroadcastHttp',
-            );
-            await http.post(
-              url,
-              headers: {'Content-Type': 'application/json'},
-              body: jsonEncode({
-                'title': 'آپ کے سوال کا جواب دے دیا گیا ہے / Question Answered',
-                'body': 'علمائے کرام نے آپ کے سوال کا جواب فراہم کر دیا ہے۔ دیکھنے کے لیے ٹیپ کریں۔',
-                'target': question.userId,
-                'fcmToken': question.fcmToken,
-                'type': 'question_answered',
-                'questionId': questionId,
-              }),
-            );
-          } catch (_) {}
-        }
+      if (question!.fcmToken != null && question!.fcmToken!.isNotEmpty) {
+        notifData['fcm_token'] = question!.fcmToken;
+        notifData['token'] = question!.fcmToken;
       }
+
+      final notifDocRef = await _firestore.collection('notifications').add(notifData);
+
+      // Pass exact Firestore notification doc ID so FCM and in-app listener share one canonical dedup ID.
+      bool v1Sent = false;
+      if (question!.fcmToken != null && question!.fcmToken!.isNotEmpty) {
+        try {
+          v1Sent = await FcmV1Service.sendToToken(
+            fcmToken: question!.fcmToken!,
+            title: notifTitle,
+            body: notifBody,
+            type: 'question_answered',
+            id: notifDocRef.id,
+            route: '/qna',
+            questionId: questionId,
+          );
+        } catch (_) {}
+      } else {
+        try {
+          v1Sent = await FcmV1Service.sendBroadcast(
+            topic: 'user_${question!.userId}',
+            title: notifTitle,
+            body: notifBody,
+            type: 'question_answered',
+            id: notifDocRef.id,
+            route: '/qna',
+            questionId: questionId,
+          );
+        } catch (_) {}
+      }
+
+      try {
+        await notifDocRef.update({
+          'status': v1Sent ? 'delivered' : 'saved_only',
+        });
+      } catch (_) {}
+
+      return v1Sent;
     } catch (e) {
       if (kDebugMode) print('AdminService.answerQuestion notification error: $e');
+      return false;
     }
   }
 

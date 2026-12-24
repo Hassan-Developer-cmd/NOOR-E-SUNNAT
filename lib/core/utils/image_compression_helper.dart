@@ -94,15 +94,17 @@ class ImageCompressionHelper {
     }
 
     // Secondary dimensional downscale fallback for extremely high-frequency images
-    if (compressedJpg.lengthInBytes > maxSizeBytes) {
+    // Never raise quality above currentQuality so output cannot grow larger than the loop result.
+    while (compressedJpg.lengthInBytes > maxSizeBytes && resizedImage.width > 64) {
       final fallbackWidth = (resizedImage.width * 0.75).round();
       final fallbackResized = img.copyResize(
         resizedImage,
         width: fallbackWidth > 0 ? fallbackWidth : 1,
         interpolation: img.Interpolation.linear,
       );
-      compressedJpg = Uint8List.fromList(img.encodeJpg(fallbackResized, quality: 60));
+      final candidate = Uint8List.fromList(img.encodeJpg(fallbackResized, quality: currentQuality));
       resizedImage = fallbackResized;
+      compressedJpg = candidate;
     }
 
     final base64String = base64Encode(compressedJpg);

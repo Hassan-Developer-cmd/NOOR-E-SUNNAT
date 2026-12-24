@@ -16,6 +16,8 @@ void main() {
       expect(NumberFormatter.formatCompact(12500), '12.5K');
       expect(NumberFormatter.formatCompact(100000), '100K');
       expect(NumberFormatter.formatCompact(999900), '999.9K');
+      expect(NumberFormatter.formatCompact(999990), '1M');
+      expect(NumberFormatter.formatCompact(10040), '10K');
     });
 
     test('formats millions with M suffix', () {

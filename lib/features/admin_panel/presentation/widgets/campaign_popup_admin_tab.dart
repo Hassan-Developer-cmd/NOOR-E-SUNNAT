@@ -83,14 +83,24 @@ class _CampaignPopupAdminTabState extends State<CampaignPopupAdminTab> {
         _detailsUrController.text = config.detailsUrdu;
         _buttonTextEnController.text = config.buttonTextEnglish;
         _buttonTextUrController.text = config.buttonTextUrdu;
-        _targetRoute = config.targetRoute.isNotEmpty ? config.targetRoute : '/events';
+        final loadedRoute = config.targetRoute.isNotEmpty ? config.targetRoute : '/events';
+        final validRoutes = _availableRoutes.map((e) => e['route']).toSet();
+        _targetRoute = validRoutes.contains(loadedRoute) ? loadedRoute : '/events';
         _imageType = config.imageType;
         _imageUrlController.text = config.imageUrl ?? '';
         _imageBase64 = config.imageBase64;
         _isLoading = false;
       });
     } catch (e) {
-      if (mounted) setState(() => _isLoading = false);
+      if (mounted) {
+        setState(() => _isLoading = false);
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text('Failed to load campaign popup config: $e'),
+            backgroundColor: Colors.red.shade700,
+          ),
+        );
+      }
     }
   }
 
@@ -145,7 +155,7 @@ class _CampaignPopupAdminTabState extends State<CampaignPopupAdminTab> {
       final picker = ImagePicker();
       final XFile? file = await picker.pickImage(source: ImageSource.gallery);
 
-      if (file == null) return;
+      if (file == null || !mounted) return;
 
       setState(() => _isUploadingImage = true);
 
@@ -158,6 +168,7 @@ class _CampaignPopupAdminTabState extends State<CampaignPopupAdminTab> {
         maxSizeKb: 200,
       );
 
+      if (!mounted) return;
       setState(() {
         _imageBase64 = compResult.base64String;
         _imageType = CampaignPopupModel.imageTypeBase64;
@@ -188,7 +199,15 @@ class _CampaignPopupAdminTabState extends State<CampaignPopupAdminTab> {
         );
       }
     } catch (e) {
-      if (mounted) setState(() => _isUploadingImage = false);
+      if (mounted) {
+        setState(() => _isUploadingImage = false);
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text('Failed to process image: $e'),
+            backgroundColor: Colors.red.shade700,
+          ),
+        );
+      }
     }
   }
 
@@ -659,7 +678,7 @@ class _CampaignPopupAdminTabState extends State<CampaignPopupAdminTab> {
             child: DropdownButtonHideUnderline(
               child: DropdownButton<String>(
                 isExpanded: true,
-                value: _targetRoute,
+                value: _availableRoutes.any((r) => r['route'] == _targetRoute) ? _targetRoute : '/events',
                 icon: const Icon(Icons.keyboard_arrow_down_rounded, color: AppColors.primaryEmerald),
                 items: _availableRoutes.map((item) {
                   return DropdownMenuItem<String>(

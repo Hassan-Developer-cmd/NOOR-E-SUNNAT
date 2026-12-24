@@ -8,6 +8,11 @@ class NumberFormatter {
   /// - 1M - 999M: "X.XM" (e.g., 1.2M)
   /// - 1B - 999B: "X.XB" (e.g., 1.2B)
   /// - 1T+: "X.XT" (e.g., 1.2T)
+  static String _formatScaled(num value, num divisor, String suffix) {
+    final double rounded = (value / divisor * 10).round() / 10;
+    return '${rounded.toStringAsFixed(rounded % 1 == 0 ? 0 : 1)}$suffix';
+  }
+
   static String formatCompact(num value) {
     if (value.isNaN || value.isInfinite) return '0';
     if (value < 0) {
@@ -20,22 +25,18 @@ class NumberFormatter {
         RegExp(r'(\d{1,3})(?=(\d{3})+(?!\d))'),
         (Match m) => '${m[1]},',
       );
-    } else if (value < 1000000) {
-      // 10K - 999K
-      final double formatted = value / 1000;
-      return '${formatted.toStringAsFixed(formatted % 1 == 0 ? 0 : 1)}K';
-    } else if (value < 1000000000) {
-      // 1M - 999M
-      final double formatted = value / 1000000;
-      return '${formatted.toStringAsFixed(formatted % 1 == 0 ? 0 : 1)}M';
-    } else if (value < 1000000000000) {
-      // 1B - 999B
-      final double formatted = value / 1000000000;
-      return '${formatted.toStringAsFixed(formatted % 1 == 0 ? 0 : 1)}B';
+    } else if (value < 999950) {
+      // 10K - 999.9K (999,950+ rounds cleanly to 1M instead of 1000.0K)
+      return _formatScaled(value, 1000, 'K');
+    } else if (value < 999950000) {
+      // 1M - 999.9M
+      return _formatScaled(value, 1000000, 'M');
+    } else if (value < 999950000000) {
+      // 1B - 999.9B
+      return _formatScaled(value, 1000000000, 'B');
     } else {
       // 1T+
-      final double formatted = value / 1000000000000;
-      return '${formatted.toStringAsFixed(formatted % 1 == 0 ? 0 : 1)}T';
+      return _formatScaled(value, 1000000000000, 'T');
     }
   }
 

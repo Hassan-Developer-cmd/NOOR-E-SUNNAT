@@ -5,6 +5,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 import 'package:flutter/foundation.dart';
 import '../core/models/app_user.dart';
 import 'counter_service.dart';
+import 'notification_service.dart';
 
 class GoogleSignInResult {
   final User? user;
@@ -191,13 +192,13 @@ class AuthService {
       final Map<String, dynamic> updates = {};
       if (customName != null && customName.isNotEmpty) {
         updates['username'] = customName;
-      } else if (!data.containsKey('username') || (data['username'] as String).isEmpty) {
+      } else if (data['username'] is! String || (data['username'] as String).isEmpty) {
         if (firebaseUser.displayName?.isNotEmpty == true) {
           updates['username'] = firebaseUser.displayName;
         }
       }
       if (firebaseUser.email != null && firebaseUser.email!.isNotEmpty) {
-        if (!data.containsKey('email') || (data['email'] as String).isEmpty) {
+        if (data['email'] is! String || (data['email'] as String).isEmpty) {
           updates['email'] = firebaseUser.email;
         }
       }
@@ -329,6 +330,27 @@ class AuthService {
     final uid = user.uid;
     final email = user.email ?? '';
 
+    // 0. For email/password users supplying a password, verify/reauthenticate BEFORE deleting data
+    // so a wrong password or failed reauth never wipes Firestore/local data prematurely.
+    if (reauthPassword != null && reauthPassword.isNotEmpty) {
+      await reauthenticateUser(password: reauthPassword);
+    }
+
+    // Also guard against stale sessions: require recent sign-in (< 5 min) before wiping data.
+    final lastSignIn = user.metadata.lastSignInTime;
+    final isStaleSession = lastSignIn != null &&
+        DateTime.now().toUtc().difference(lastSignIn.toUtc()) > const Duration(minutes: 4);
+    if (isStaleSession && (reauthPassword == null || reauthPassword.isEmpty)) {
+      if (isGoogleUser) {
+        await reauthenticateUser();
+      } else {
+        throw FirebaseAuthException(
+          code: 'requires-recent-login',
+          message: 'Please re-authenticate before deleting your account.',
+        );
+      }
+    }
+
     // 1. Comprehensive Firestore data purge BEFORE Auth deletion (while still authenticated)
     try {
       final List<DocumentReference> docsToDelete = [];
@@ -428,24 +450,36 @@ class AuthService {
       if (kDebugMode) print('AuthService.deleteAccount Firestore cleanup warning: $e');
     }
 
-    // 2. Clear all device storage: wipe all streak, points, daily Durood caches, and tokens
+    // 2. Clear user-scoped device storage (preserve global app flags such as terms/reset markers)
     try {
       final prefs = await SharedPreferences.getInstance();
-      await prefs.clear();
+      final keysToRemove = prefs.getKeys().where((k) =>
+          k.contains(uid) ||
+          k.startsWith('auth_session_') ||
+          k == 'cached_active_uid' ||
+          k == 'fcm_subscribed_user_topic').toList();
+      for (final key in keysToRemove) {
+        await prefs.remove(key);
+      }
     } catch (e) {
-      if (kDebugMode) print('AuthService.deleteAccount prefs.clear error: $e');
+      if (kDebugMode) print('AuthService.deleteAccount prefs cleanup error: $e');
     }
 
-    // 3. Reset in-memory CounterService state
+    // 3. Reset in-memory CounterService state & unsubscribe private user FCM topic
+    try {
+      await NotificationService.handleUserSignedOut();
+    } catch (_) {}
     try {
       CounterService().resetLocalState();
     } catch (_) {}
 
-    // 4. Disconnect Google Sign-In session explicitly so it doesn't auto-link old tokens
-    try {
-      await _googleSignIn.signOut();
-      await _googleSignIn.disconnect();
-    } catch (_) {}
+    // 4. Disconnect Google Sign-In session only for Google accounts
+    if (isGoogleUser) {
+      try {
+        await _googleSignIn.signOut();
+        await _googleSignIn.disconnect();
+      } catch (_) {}
+    }
 
     _ensuredUids.clear();
 
@@ -468,6 +502,8 @@ class AuthService {
 
   /// Explicitly signs out of Firebase Auth and clears local session persistence.
   static Future<void> signOut() async {
+    await NotificationService.handleUserSignedOut();
+    _ensuredUids.clear();
     await _clearLocalSession();
     await Future.wait([_auth.signOut(), _googleSignIn.signOut()]);
   }

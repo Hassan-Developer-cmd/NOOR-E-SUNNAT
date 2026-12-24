@@ -15,6 +15,7 @@ class DailyContentModel {
   final bool isTopicOfTheDayFlag;
   final DateTime? scheduledDate;
   final DateTime? createdAt;
+  final DateTime? updatedAt;
 
   const DailyContentModel({
     required this.id,
@@ -31,122 +32,143 @@ class DailyContentModel {
     bool isTopicOfTheDay = false,
     this.scheduledDate,
     this.createdAt,
+    this.updatedAt,
   }) : isTopicOfTheDayFlag = isTopicOfTheDay;
 
-  bool get isTopicOfTheDay {
+  bool get isExplicitTopicType {
     final normalized = type.toLowerCase();
     return normalized == 'topicoftheday' ||
         normalized == 'topic_of_the_day' ||
-        normalized == 'topic' ||
-        isTopicOfTheDayFlag;
+        normalized == 'topic';
   }
+
+  bool get isTopicOfTheDay => isExplicitTopicType || isTopicOfTheDayFlag;
 
   bool get isHadith => type.toLowerCase() == 'hadith';
   bool get isAyat => type.toLowerCase() == 'ayat';
 
+  static String _pickFirstNonEmpty(Map<String, dynamic> map, List<String> keys) {
+    for (final key in keys) {
+      final value = map[key];
+      if (value is String && value.trim().isNotEmpty) {
+        return value;
+      }
+    }
+    return '';
+  }
+
+  static DateTime? _parseDate(dynamic raw) {
+    if (raw is Timestamp) return raw.toDate();
+    if (raw is DateTime) return raw;
+    if (raw is String && raw.isNotEmpty) return DateTime.tryParse(raw);
+    if (raw is int && raw > 0) return DateTime.fromMillisecondsSinceEpoch(raw);
+    return null;
+  }
+
   factory DailyContentModel.fromMap(String id, Map<String, dynamic> map) {
-    DateTime? date;
-    final rawDate = map['scheduled_date'] ?? map['scheduledDate'] ?? map['date'];
-    if (rawDate is Timestamp) {
-      date = rawDate.toDate();
-    } else if (rawDate is String && rawDate.isNotEmpty) {
-      date = DateTime.tryParse(rawDate);
-    }
+    final date = _parseDate(map['scheduled_date'] ?? map['scheduledDate'] ?? map['date']);
+    final created = _parseDate(map['created_at'] ?? map['createdAt'] ?? map['timestamp']);
+    final updated = _parseDate(map['updated_at'] ?? map['updatedAt']);
 
-    DateTime? created;
-    final rawCreated = map['created_at'] ?? map['createdAt'] ?? map['timestamp'];
-    if (rawCreated is Timestamp) {
-      created = rawCreated.toDate();
-    } else if (rawCreated is String && rawCreated.isNotEmpty) {
-      created = DateTime.tryParse(rawCreated);
-    }
+    final resolvedTitle = _pickFirstNonEmpty(map, const [
+      'title',
+      'title_en',
+      'titleEn',
+      'topic',
+      'topic_en',
+      'topicEn',
+    ]);
 
-    final resolvedTitle = (map['title'] ??
-            map['title_en'] ??
-            map['titleEn'] ??
-            map['topic'] ??
-            map['topic_en'] ??
-            map['topicEn'] ??
-            '') as String;
+    final resolvedTitleUr = _pickFirstNonEmpty(map, const [
+      'title_ur',
+      'titleUr',
+      'title_urdu',
+      'topic_ur',
+      'topicUr',
+      'topic_urdu',
+      'topicUrdu',
+      'urdu_title',
+      'urduTitle',
+    ]);
 
-    final resolvedTitleUr = (map['title_ur'] ??
-            map['titleUr'] ??
-            map['title_urdu'] ??
-            map['topic_ur'] ??
-            map['topicUr'] ??
-            map['topic_urdu'] ??
-            map['topicUrdu'] ??
-            map['urdu_title'] ??
-            map['urduTitle'] ??
-            '') as String;
+    final resolvedArabic = _pickFirstNonEmpty(map, const [
+      'arabic_text',
+      'arabicText',
+      'arabic',
+      'matn',
+      'text_ar',
+    ]);
 
-    final resolvedArabic = (map['arabic_text'] ??
-            map['arabicText'] ??
-            map['arabic'] ??
-            map['matn'] ??
-            map['text_ar'] ??
-            '') as String;
+    final resolvedContent = _pickFirstNonEmpty(map, const [
+      'content',
+      'content_en',
+      'contentEn',
+      'text',
+      'text_en',
+      'textEn',
+      'translation',
+      'translation_en',
+      'translationEn',
+      'english_text',
+      'englishText',
+      'body',
+      'body_en',
+    ]);
 
-    final resolvedContent = (map['content'] ??
-            map['content_en'] ??
-            map['contentEn'] ??
-            map['text'] ??
-            map['text_en'] ??
-            map['textEn'] ??
-            map['translation'] ??
-            map['translation_en'] ??
-            map['translationEn'] ??
-            map['english_text'] ??
-            map['englishText'] ??
-            map['body'] ??
-            map['body_en'] ??
-            '') as String;
+    final resolvedContentUr = _pickFirstNonEmpty(map, const [
+      'content_ur',
+      'contentUr',
+      'content_urdu',
+      'text_ur',
+      'textUr',
+      'text_urdu',
+      'urduText',
+      'urdu_text',
+      'translation_ur',
+      'translationUr',
+      'translation_urdu',
+      'translationUrdu',
+      'urdu_translation',
+      'urdu',
+      'body_ur',
+      'body_urdu',
+    ]);
 
-    final resolvedContentUr = (map['content_ur'] ??
-            map['contentUr'] ??
-            map['content_urdu'] ??
-            map['text_ur'] ??
-            map['textUr'] ??
-            map['text_urdu'] ??
-            map['urduText'] ??
-            map['urdu_text'] ??
-            map['translation_ur'] ??
-            map['translationUr'] ??
-            map['translation_urdu'] ??
-            map['translationUrdu'] ??
-            map['urdu_translation'] ??
-            map['urdu'] ??
-            map['body_ur'] ??
-            map['body_urdu'] ??
-            '') as String;
+    final resolvedCitation = _pickFirstNonEmpty(map, const [
+      'citation',
+      'citation_en',
+      'citationEn',
+      'book',
+      'book_en',
+      'reference',
+      'reference_en',
+      'referenceEn',
+      'source',
+    ]);
 
-    final resolvedCitation = (map['citation'] ??
-            map['citation_en'] ??
-            map['citationEn'] ??
-            map['book'] ??
-            map['book_en'] ??
-            map['reference'] ??
-            map['reference_en'] ??
-            map['referenceEn'] ??
-            map['source'] ??
-            '') as String;
+    final resolvedCitationUr = _pickFirstNonEmpty(map, const [
+      'citation_ur',
+      'citationUr',
+      'citation_urdu',
+      'book_ur',
+      'bookUr',
+      'book_urdu',
+      'reference_ur',
+      'referenceUr',
+      'reference_urdu',
+      'source_ur',
+      'source_urdu',
+    ]);
 
-    final resolvedCitationUr = (map['citation_ur'] ??
-            map['citationUr'] ??
-            map['citation_urdu'] ??
-            map['book_ur'] ??
-            map['bookUr'] ??
-            map['book_urdu'] ??
-            map['reference_ur'] ??
-            map['referenceUr'] ??
-            map['reference_urdu'] ??
-            map['source_ur'] ??
-            map['source_urdu'] ??
-            '') as String;
+    final rawType = (map['type'] as String? ?? 'hadith').trim();
+    final normalizedType = (rawType.toLowerCase() == 'topic_of_the_day' ||
+            rawType.toLowerCase() == 'topic')
+        ? 'topicOfTheDay'
+        : rawType;
 
     return DailyContentModel(
       id: id,
-      type: map['type'] as String? ?? 'hadith',
+      type: normalizedType,
       title: resolvedTitle,
       titleUr: resolvedTitleUr,
       arabicText: resolvedArabic,
@@ -161,6 +183,7 @@ class DailyContentModel {
           false,
       scheduledDate: date,
       createdAt: created,
+      updatedAt: updated,
     );
   }
 
@@ -175,12 +198,15 @@ class DailyContentModel {
         'citation_ur': citationUr,
         'image_url': imageUrl,
         'is_active': isActive,
-        'is_topic_of_the_day': isTopicOfTheDay,
+        'is_topic_of_the_day': isExplicitTopicType || isTopicOfTheDayFlag,
         'scheduled_date': scheduledDate != null
             ? Timestamp.fromDate(scheduledDate!)
             : FieldValue.serverTimestamp(),
         'created_at': createdAt != null
             ? Timestamp.fromDate(createdAt!)
+            : FieldValue.serverTimestamp(),
+        'updated_at': updatedAt != null
+            ? Timestamp.fromDate(updatedAt!)
             : FieldValue.serverTimestamp(),
       };
 
@@ -199,6 +225,7 @@ class DailyContentModel {
     bool? isTopicOfTheDay,
     DateTime? scheduledDate,
     DateTime? createdAt,
+    DateTime? updatedAt,
   }) {
     return DailyContentModel(
       id: id ?? this.id,
@@ -215,11 +242,15 @@ class DailyContentModel {
       isTopicOfTheDay: isTopicOfTheDay ?? this.isTopicOfTheDay,
       scheduledDate: scheduledDate ?? this.scheduledDate,
       createdAt: createdAt ?? this.createdAt,
+      updatedAt: updatedAt ?? this.updatedAt,
     );
   }
 
   static bool _containsUrduOrArabic(String text) {
-    return RegExp(r'[\u0600-\u06FF\u0750-\u077F\uFB50-\uFDFF\uFE70-\uFEFF]').hasMatch(text);
+    // Strip common honorific ligatures (ﷺ U+FDFA, ﷻ U+FDFB) so English text containing them
+    // is not misclassified as Urdu/Arabic script.
+    final cleaned = text.replaceAll(RegExp(r'[\uFDFA\uFDFB]'), '');
+    return RegExp(r'[\u0600-\u06FF\u0750-\u077F\uFB50-\uFDFF\uFE70-\uFEFF]').hasMatch(cleaned);
   }
 
   String getTitle(bool isUrdu) {

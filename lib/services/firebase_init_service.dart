@@ -1,23 +1,21 @@
 import 'package:cloud_firestore/cloud_firestore.dart';
 import 'package:firebase_auth/firebase_auth.dart';
 import 'package:flutter/foundation.dart';
-import '../core/utils/firestore_seeder.dart';
 
 class FirebaseInitService {
-  /// Ensures initial Firestore collections exist and are seeded safely
-  /// without disrupting any existing user authentication sessions.
+  /// Performs safe non-destructive startup verification without auto-seeding
+  /// content collections (events, daily_content, masail_entries, aqaid_entries).
+  /// Admin-managed content must never be resurrected by regular app launches;
+  /// initial seeding is triggered explicitly from the Admin Panel.
   static Future<void> seedInitialDatabase() async {
     final firestore = FirebaseFirestore.instance;
 
     try {
-      // Perform automated Firestore collection inspection and safe seeding
-      await FirestoreSeeder.checkAndSeedFirestore();
-
-      // Ensure admin roles and metadata are registered in Firestore
+      // Ensure admin roles and metadata are registered in Firestore for admin accounts
       await _ensureAdminMetadataInFirestore(firestore);
 
       if (kDebugMode) {
-        print('FirebaseInitService: Successfully verified initial Firestore collections.');
+        print('FirebaseInitService: Startup metadata check complete (auto-seeding disabled).');
       }
     } catch (e) {
       if (kDebugMode) {

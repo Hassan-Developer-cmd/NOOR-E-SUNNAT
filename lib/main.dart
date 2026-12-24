@@ -33,6 +33,28 @@ final LanguageProvider globalLanguageProvider = LanguageProvider();
 /// Top-level background message handler invoked by native Android/iOS when the app is closed or in background.
 @pragma('vm:entry-point')
 Future<void> _firebaseMessagingBackgroundHandler(RemoteMessage message) async {
+  // When a notification payload is present, Android/iOS OS renders it automatically.
+  // Persist its canonical dedup key so reopening the app never pops a second local banner,
+  // and skip showing another local notification here.
+  if (message.notification != null) {
+    WidgetsFlutterBinding.ensureInitialized();
+    try {
+      final bgKey = NotificationService.resolveDedupKey(
+        message.data,
+        messageId: message.messageId,
+        title: message.notification?.title,
+        body: message.notification?.body,
+      );
+      await NotificationService.recordBackgroundDelivery(dedupKey: bgKey);
+    } catch (_) {}
+    if (kDebugMode) {
+      print(
+        'FCM Background notification handled by OS: ${message.messageId} (skipping duplicate local display)',
+      );
+    }
+    return;
+  }
+
   WidgetsFlutterBinding.ensureInitialized();
   try {
     await Firebase.initializeApp(
@@ -42,90 +64,97 @@ Future<void> _firebaseMessagingBackgroundHandler(RemoteMessage message) async {
 
   if (kDebugMode) {
     print(
-      'FCM Background message received: ${message.messageId}, notification: ${message.notification?.title}, data: ${message.data}',
+      'FCM Background data-only message received: ${message.messageId}, data: ${message.data}',
     );
   }
 
   try {
-    final title = message.notification?.title ??
-        message.data['title'] ??
-        message.data['title_ur'] ??
-        message.data['title_en'] ??
-        'NOOR E SUNNAT';
-    final body = message.notification?.body ??
-        message.data['body'] ??
-        message.data['body_ur'] ??
-        message.data['body_en'] ??
-        message.data['message'] ??
-        '';
+    final cleanTitle = (message.data['title'] ??
+            message.data['title_en'] ??
+            message.data['title_ur'] ??
+            '')
+        .toString()
+        .trim();
+    final cleanBody = (message.data['body'] ??
+            message.data['body_en'] ??
+            message.data['body_ur'] ??
+            message.data['message'] ??
+            '')
+        .toString()
+        .trim();
 
-    final cleanTitle = title.toString().trim();
-    final cleanBody = body.toString().trim();
-
-    if (cleanTitle.isNotEmpty || cleanBody.isNotEmpty) {
-      final localNotif = FlutterLocalNotificationsPlugin();
-      const androidInit = AndroidInitializationSettings('@mipmap/ic_launcher');
-      const darwinInit = DarwinInitializationSettings(
-        requestAlertPermission: true,
-        requestBadgePermission: true,
-        requestSoundPermission: true,
-      );
-      const initSettings = InitializationSettings(
-        android: androidInit,
-        iOS: darwinInit,
-      );
-      await localNotif.initialize(settings: initSettings);
-
-      final androidImpl = localNotif
-          .resolvePlatformSpecificImplementation<AndroidFlutterLocalNotificationsPlugin>();
-      await androidImpl?.createNotificationChannel(highImportanceChannel);
-
-      final docId = (message.data['id'] ??
-              message.data['eventId'] ??
-              message.data['questionId'] ??
-              '')
-          .toString()
-          .trim();
-
-      final notifId = docId.isNotEmpty
-          ? (docId.hashCode & 0x7FFFFFFF)
-          : (message.messageId.hashCode & 0x7FFFFFFF);
-
-      final androidDetails = AndroidNotificationDetails(
-        highImportanceChannel.id,
-        highImportanceChannel.name,
-        channelDescription: highImportanceChannel.description,
-        importance: Importance.max,
-        priority: Priority.high,
-        icon: '@mipmap/ic_launcher',
-        enableVibration: true,
-        playSound: true,
-        styleInformation: BigTextStyleInformation(
-          cleanBody,
-          contentTitle: cleanTitle,
-          summaryText: 'NOOR E SUNNAT',
-        ),
-      );
-
-      final notificationDetails = NotificationDetails(
-        android: androidDetails,
-        iOS: const DarwinNotificationDetails(
-          presentAlert: true,
-          presentBadge: true,
-          presentSound: true,
-          presentBanner: true,
-          presentList: true,
-        ),
-      );
-
-      await localNotif.show(
-        id: notifId,
-        title: cleanTitle,
-        body: cleanBody,
-        notificationDetails: notificationDetails,
-        payload: docId.isNotEmpty ? docId : null,
-      );
+    // Never display empty or placeholder-only notifications.
+    if (!NotificationService.isValidNotificationContent(cleanTitle, cleanBody)) {
+      if (kDebugMode) {
+        print('FCM Background: Ignored empty/invalid data-only payload.');
+      }
+      return;
     }
+
+    final localNotif = FlutterLocalNotificationsPlugin();
+    const androidInit = AndroidInitializationSettings('@mipmap/ic_launcher');
+    const darwinInit = DarwinInitializationSettings(
+      requestAlertPermission: true,
+      requestBadgePermission: true,
+      requestSoundPermission: true,
+    );
+    const initSettings = InitializationSettings(
+      android: androidInit,
+      iOS: darwinInit,
+    );
+    await localNotif.initialize(settings: initSettings);
+
+    final androidImpl = localNotif
+        .resolvePlatformSpecificImplementation<AndroidFlutterLocalNotificationsPlugin>();
+    await androidImpl?.createNotificationChannel(highImportanceChannel);
+
+    final rawDocId = (message.data['id'] ?? '').toString().trim();
+    final dedupKey = NotificationService.resolveDedupKey(
+      message.data,
+      messageId: message.messageId,
+      title: cleanTitle,
+      body: cleanBody,
+    );
+
+    await NotificationService.recordBackgroundDelivery(dedupKey: dedupKey);
+
+    final notifId = dedupKey.hashCode & 0x7FFFFFFF;
+
+    final androidDetails = AndroidNotificationDetails(
+      highImportanceChannel.id,
+      highImportanceChannel.name,
+      channelDescription: highImportanceChannel.description,
+      importance: Importance.max,
+      priority: Priority.high,
+      icon: '@mipmap/ic_launcher',
+      tag: dedupKey.isNotEmpty ? dedupKey : null,
+      enableVibration: true,
+      playSound: true,
+      styleInformation: BigTextStyleInformation(
+        cleanBody,
+        contentTitle: cleanTitle,
+        summaryText: 'NOOR E SUNNAT',
+      ),
+    );
+
+    final notificationDetails = NotificationDetails(
+      android: androidDetails,
+      iOS: const DarwinNotificationDetails(
+        presentAlert: true,
+        presentBadge: true,
+        presentSound: true,
+        presentBanner: true,
+        presentList: true,
+      ),
+    );
+
+    await localNotif.show(
+      id: notifId,
+      title: cleanTitle,
+      body: cleanBody,
+      notificationDetails: notificationDetails,
+      payload: rawDocId.isNotEmpty ? rawDocId : null,
+    );
   } catch (e) {
     if (kDebugMode) print('Background local notification fallback error: $e');
   }
@@ -179,46 +208,10 @@ void _initNonBlockingServices() {
   // Safe background Firestore collections verification
   unawaited(FirebaseInitService.seedInitialDatabase());
 
-  // Local notifications & notification stream init
-  unawaited(NotificationService.initialize());
-
-  // Native mobile push messaging & topics
+  // Mobile-only notification initialization (single owner: avoids duplicate listeners,
+  // duplicate permission prompts, and prevents Web Admin Portal from attaching listeners).
   if (!kIsWeb) {
-    unawaited(_initMobileMessaging());
-  }
-}
-
-Future<void> _initMobileMessaging() async {
-  try {
-    final messaging = FirebaseMessaging.instance;
-    await messaging.requestPermission(
-      alert: true,
-      badge: true,
-      sound: true,
-      provisional: false,
-    );
-
-    try {
-      await messaging.subscribeToTopic('all_users');
-      if (kDebugMode) print('Subscribed to all_users topic on background boot');
-    } catch (e) {
-      if (kDebugMode) print('Error subscribing to all_users topic: $e');
-    }
-
-    final androidImpl = flutterLocalNotificationsPlugin
-        .resolvePlatformSpecificImplementation<
-          AndroidFlutterLocalNotificationsPlugin
-        >();
-    await androidImpl?.createNotificationChannel(highImportanceChannel);
-    await androidImpl?.requestNotificationsPermission();
-
-    await messaging.setForegroundNotificationPresentationOptions(
-      alert: true,
-      badge: true,
-      sound: true,
-    );
-  } catch (e) {
-    if (kDebugMode) print('Background messaging initialization notice: $e');
+    unawaited(NotificationService.initialize());
   }
 }
 

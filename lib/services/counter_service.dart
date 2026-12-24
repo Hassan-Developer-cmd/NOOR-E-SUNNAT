@@ -138,9 +138,58 @@ class CounterService extends ChangeNotifier with WidgetsBindingObserver {
   DateTime? _lastResetTime;
   Timer? _debounceTimer;
   String? _lastKnownGlobalDate;
+  String? _boundDailyDate;
+  bool _hasDailySnapshotForToday = false;
 
   static const Duration _debounceDuration = Duration(milliseconds: 650);
   static const Duration _idleThreshold = Duration(milliseconds: 1800);
+
+  static String _pendingDiffKey(String uid) => 'pending_durood_diff_$uid';
+  static String _pendingDateKey(String uid) => 'pending_durood_date_$uid';
+
+  static int _parseNonNegativeInt(dynamic raw) {
+    if (raw == null) return 0;
+    final int parsed = raw is num
+        ? raw.toInt()
+        : (int.tryParse(raw.toString().replaceAll(',', '').trim()) ??
+            double.tryParse(raw.toString().replaceAll(',', '').trim())?.toInt() ??
+            0);
+    if (parsed < 0 || parsed > 1000000000) return 0;
+    return parsed;
+  }
+
+  Future<void> _persistPendingBuffer() async {
+    try {
+      final uid = _activeUid ?? _auth.currentUser?.uid;
+      if (uid == null || uid == 'guest') return;
+      final prefs = _prefs ?? await SharedPreferences.getInstance();
+      final totalPending = _pendingBuffer + _inFlightBuffer;
+      if (totalPending > 0) {
+        await prefs.setInt(_pendingDiffKey(uid), totalPending);
+        await prefs.setString(_pendingDateKey(uid), _todayDateString);
+      } else {
+        await prefs.remove(_pendingDiffKey(uid));
+        await prefs.remove(_pendingDateKey(uid));
+      }
+    } catch (_) {}
+  }
+
+  void _restorePendingBufferIfNeeded(String uid) {
+    try {
+      final prefs = _prefs;
+      if (prefs == null) return;
+      final savedDiff = prefs.getInt(_pendingDiffKey(uid)) ?? 0;
+      final savedDate = prefs.getString(_pendingDateKey(uid));
+      if (savedDiff > 0 && savedDate == _todayDateString && _pendingBuffer == 0 && _inFlightBuffer == 0) {
+        _pendingBuffer = savedDiff;
+        _debounceTimer?.cancel();
+        _debounceTimer = Timer(_debounceDuration, () => _commitPendingBuffer());
+      } else if (savedDiff > 0 && savedDate != _todayDateString) {
+        prefs.remove(_pendingDiffKey(uid));
+        prefs.remove(_pendingDateKey(uid));
+      }
+    } catch (_) {}
+  }
 
   /// Returns total active uncommitted increment (pending in timer queue + actively in-flight to Firestore)
   int get pendingBuffer => _pendingBuffer + _inFlightBuffer;
@@ -333,13 +382,16 @@ class CounterService extends ChangeNotifier with WidgetsBindingObserver {
       final uid = _activeUid ?? _auth.currentUser?.uid;
       final userKey = _todayKey;
 
-      await prefs.setInt(_keyGlobalTotal, _snapshot.globalTotal);
-      if (StreakHelper.isSameDay(todayStr, prefs.getString(_keyGlobalDate) ?? todayStr)) {
-        await prefs.setInt(_keyGlobalToday, _snapshot.globalToday);
-      } else {
-        await prefs.remove(_keyGlobalToday);
-      }
-      await prefs.setString(_keyGlobalDate, todayStr);
+    // 0. Check global date roll-over before overwriting stored date
+    final prevGlobalDate = prefs.getString(_keyGlobalDate);
+    final bool isSameGlobalDay = prevGlobalDate == null || StreakHelper.isSameDay(todayStr, prevGlobalDate);
+    await prefs.setInt(_keyGlobalTotal, _snapshot.globalTotal);
+    if (isSameGlobalDay) {
+      await prefs.setInt(_keyGlobalToday, _snapshot.globalToday);
+    } else {
+      await prefs.setInt(_keyGlobalToday, 0);
+    }
+    await prefs.setString(_keyGlobalDate, todayStr);
       await prefs.setInt(userKey, _snapshot.personalToday);
       if (uid != null && uid != 'guest') {
         await prefs.setInt('my_today_${uid}_$todayStr', _snapshot.personalToday);
@@ -384,17 +436,23 @@ class CounterService extends ChangeNotifier with WidgetsBindingObserver {
   }
 
   String? _activeUid;
+  int _resetEpoch = 0;
+  Timer? _retryTimer;
 
   /// Completely resets in-memory and local cached personal counter state on sign out or account deletion.
   void resetLocalState() {
     final oldUid = _activeUid;
     _activeUid = null;
+    _boundDailyDate = null;
+    _hasDailySnapshotForToday = false;
     _pendingBuffer = 0;
     _inFlightBuffer = 0;
     _lastTapTime = null;
     _lastResetTime = null;
     _debounceTimer?.cancel();
     _debounceTimer = null;
+    _retryTimer?.cancel();
+    _retryTimer = null;
     _userDailySub?.cancel();
     _userDailySub = null;
     _userSub?.cancel();
@@ -416,6 +474,8 @@ class CounterService extends ChangeNotifier with WidgetsBindingObserver {
       _prefs?.remove('cached_durood_points');
       final todayStr = _todayDateString;
       if (oldUid != null) {
+        _prefs?.remove(_pendingDiffKey(oldUid));
+        _prefs?.remove(_pendingDateKey(oldUid));
         _prefs?.remove('my_durood_${oldUid}_$todayStr');
         _prefs?.remove('my_today_${oldUid}_$todayStr');
         _prefs?.remove('my_total_$oldUid');
@@ -461,6 +521,7 @@ class CounterService extends ChangeNotifier with WidgetsBindingObserver {
         // When the user is loaded/authenticated, re-run _hydrateFromStorage()
         // so the user-specific count, streak, and points are restored instantly
         _hydrateFromStorage();
+        _restorePendingBufferIfNeeded(user.uid);
 
         // Ensure user doc exists in Firestore safely without overwriting existing counts
         await AuthService.ensureUserDocExists(user);
@@ -488,6 +549,8 @@ class CounterService extends ChangeNotifier with WidgetsBindingObserver {
   void _listenToUserDailyStats(String uid) {
     _userDailySub?.cancel();
     final todayStr = _todayDateString;
+    _boundDailyDate = todayStr;
+    _hasDailySnapshotForToday = false;
     final userKey = _todayKey;
 
     _userDailySub = _firestore
@@ -497,15 +560,17 @@ class CounterService extends ChangeNotifier with WidgetsBindingObserver {
         .doc(todayStr)
         .snapshots()
         .listen((snap) {
+      if (_todayDateString != _boundDailyDate) {
+        _checkMidnightReset();
+        return;
+      }
       if (!snap.exists || snap.data() == null) return;
 
       final data = snap.data()!;
-      final int cloudMyToday = ((data['myToday'] ??
-              data['todayDuroodCount'] ??
-              data['todayCount'] ??
-              data['count']) as num?)
-              ?.toInt() ??
-          0;
+      _hasDailySnapshotForToday = true;
+      final int cloudMyToday = _parseNonNegativeInt(
+        data['myToday'] ?? data['todayDuroodCount'] ?? data['todayCount'] ?? data['count'],
+      );
 
       // Ignore lagging cloud snapshots right after an explicit local reset
       if (_lastResetTime != null &&
@@ -514,12 +579,10 @@ class CounterService extends ChangeNotifier with WidgetsBindingObserver {
         return;
       }
 
-      // STREAM LISTENER GUARD:
-      // Optimistic local state already reflects user taps.
-      // Remote snapshot is merged only if remote count has grown larger (e.g. recitation on another device).
-      // We NEVER add pendingBuffer to incoming cloud count, as that double-counts optimistic taps!
-      final int currentLocal = _snapshot.personalToday;
-      final int effectiveMyToday = math.max(currentLocal, cloudMyToday);
+      // Skip local unconfirmed writes while a flush is still pending.
+      final int effectiveMyToday = (isActivelyTapping || pendingBuffer > 0)
+          ? math.max(_snapshot.personalToday, cloudMyToday)
+          : cloudMyToday;
 
       if (effectiveMyToday != _snapshot.personalToday) {
         _updateSnapshot(_snapshot.copyWith(personalToday: effectiveMyToday));
@@ -537,36 +600,32 @@ class CounterService extends ChangeNotifier with WidgetsBindingObserver {
 
   void _processGlobalSnap(Map<String, dynamic> data) {
     final todayStr = _todayDateString;
-    final docDate = (data['date'] ?? data['last_reset_date'] ?? data['lastUpdatedDate'])?.toString();
-    _lastKnownGlobalDate = docDate;
+    final docDate = StreakHelper.toCalendarDateString(
+      data['date'] ?? data['last_reset_date'] ?? data['lastUpdatedDate'],
+    );
+    _lastKnownGlobalDate = docDate.isNotEmpty ? docDate : null;
     final isSameDay = docDate == todayStr;
 
-    final int rawFirestoreToday = isSameDay
-        ? (((data['todayTotal'] ?? data['today_count'] ?? data['globalToday']) as num?)?.toInt() ?? 0)
+    final int firestoreToday = isSameDay
+        ? _parseNonNegativeInt(data['todayTotal'] ?? data['today_count'] ?? data['globalToday'])
         : 0;
-    final int firestoreToday = (rawFirestoreToday > 1000000000 || rawFirestoreToday < 0) ? 0 : rawFirestoreToday;
+    final int firestoreTotal = _parseNonNegativeInt(
+      data['globalTotal'] ?? data['total_count'] ?? data['totalCount'],
+    );
 
-    final int rawFirestoreTotal = ((data['globalTotal'] ?? data['total_count'] ?? data['totalCount']) as num?)?.toInt() ?? 0;
-    final int firestoreTotal = (rawFirestoreTotal > 1000000000 || rawFirestoreTotal < 0) ? 0 : rawFirestoreTotal;
-
-    // STREAM LISTENER GUARD:
-    // Optimistic local state already reflects user taps.
-    // Remote snapshot updates global count only if remote is greater (e.g. other users worldwide reciting).
-    // Never add pendingBuffer on top of remote, preventing double counting (+2 on single tap).
-    final int currentGlobalTotal = _snapshot.globalTotal;
-    final int currentGlobalToday = _snapshot.globalToday;
-
+    // While actively tapping or flushing, protect optimistic taps from stale snapshots.
+    // Once idle with zero pending buffer, trust Firestore authoritatively (including 0 resets
+    // and downward admin sync corrections).
     final int effectiveGlobalTotal;
     final int effectiveGlobalToday;
 
-    if (isActivelyTapping) {
-      effectiveGlobalTotal = math.max(currentGlobalTotal, firestoreTotal);
+    if (isActivelyTapping || pendingBuffer > 0) {
+      effectiveGlobalTotal = math.max(_snapshot.globalTotal, firestoreTotal);
       effectiveGlobalToday = isSameDay
-          ? math.max(currentGlobalToday, firestoreToday)
-          : currentGlobalToday;
+          ? math.max(_snapshot.globalToday, firestoreToday)
+          : _snapshot.globalToday;
     } else {
-      // Idle: Authoritative remote sync with Firestore
-      effectiveGlobalTotal = firestoreTotal > 0 ? firestoreTotal : currentGlobalTotal;
+      effectiveGlobalTotal = firestoreTotal;
       effectiveGlobalToday = isSameDay ? firestoreToday : 0;
     }
 
@@ -581,13 +640,17 @@ class CounterService extends ChangeNotifier with WidgetsBindingObserver {
 
     _saveToStorage();
 
-    if (!isSameDay && docDate != null) {
+    if (!isSameDay && docDate.isNotEmpty && todayStr.compareTo(docDate) > 0) {
       _resetGlobalTodayInFirestore(todayStr);
     }
   }
 
   void _processUserSnap(Map<String, dynamic> data) {
     final todayStr = _todayDateString;
+    if (_boundDailyDate != null && _boundDailyDate != todayStr) {
+      _checkMidnightReset();
+    }
+
     final dynamic rawStreakDateVal = data['lastStreakDate'];
     final dynamic rawStreakDate = (rawStreakDateVal is String && rawStreakDateVal.trim().isEmpty)
         ? null
@@ -602,9 +665,9 @@ class CounterService extends ChangeNotifier with WidgetsBindingObserver {
         data['last_durood_at'];
 
     // 1. STREAK: Parse from streak, current_streak, or daily_streak
-    final int rawStreak = ((data['streak'] ??
-        data['current_streak'] ??
-        data['daily_streak']) as num?)?.toInt() ?? 0;
+    final int rawStreak = _parseNonNegativeInt(
+      data['streak'] ?? data['current_streak'] ?? data['daily_streak'],
+    );
 
     int effectiveStreak = StreakHelper.calculateEffectiveStreak(
       storedStreak: rawStreak,
@@ -615,34 +678,45 @@ class CounterService extends ChangeNotifier with WidgetsBindingObserver {
       effectiveStreak = 1;
     }
 
-    // 2. PERSONAL TOTAL (Guarded)
-    final int firestorePersonalTotal = ((data['myTotal'] ??
-        data['personal_total_durood'] ??
-        data['total_durood_count'] ??
-        data['personal_durood'] ??
-        data['total_recitations'] ??
-        data['total_count'] ??
-        data['totalDurood']) as num?)?.toInt() ?? 0;
+    final bool busy = isActivelyTapping || pendingBuffer > 0;
 
-    final int currentLocalTotal = _snapshot.personalTotal;
-    final int effectivePersonalTotal = math.max(currentLocalTotal, firestorePersonalTotal);
+    // 2. PERSONAL TOTAL (authoritative when idle so corrections/resets propagate cleanly)
+    final int firestorePersonalTotal = _parseNonNegativeInt(
+      data['myTotal'] ??
+          data['personal_total_durood'] ??
+          data['total_durood_count'] ??
+          data['personal_durood'] ??
+          data['total_recitations'] ??
+          data['total_count'] ??
+          data['totalDurood'],
+    );
+    final int effectivePersonalTotal = busy
+        ? math.max(_snapshot.personalTotal, firestorePersonalTotal)
+        : firestorePersonalTotal;
 
-    // 3. PERSONAL TODAY fallback from user doc (Guarded)
+    // 3. PERSONAL TODAY (prefer daily_stats/{today} snapshot when available)
     final bool isSameDay = StreakHelper.isSameDay(lastActive, todayStr);
     final int? rawUserDocToday = isSameDay
-        ? (((data['myToday'] ?? data['todayDuroodCount'] ?? data['personal_today_durood'] ?? data['todayCount']) as num?)?.toInt())
+        ? _parseNonNegativeInt(
+            data['myToday'] ??
+                data['todayDuroodCount'] ??
+                data['personal_today_durood'] ??
+                data['todayCount'],
+          )
         : null;
 
     int effectivePersonalToday = _snapshot.personalToday;
-    if (rawUserDocToday != null) {
+    if (!busy && !_hasDailySnapshotForToday) {
+      effectivePersonalToday = rawUserDocToday ?? 0;
+    } else if (busy && rawUserDocToday != null) {
       effectivePersonalToday = math.max(_snapshot.personalToday, rawUserDocToday);
-    } else if (!isSameDay && !isActivelyTapping) {
-      effectivePersonalToday = 0;
     }
 
     // If midnight passed and the user doc in Firestore has stale yesterday count, purge it
-    if (!isSameDay && lastActive != null) {
-      final int staleCount = ((data['myToday'] ?? data['personal_today_durood']) as num?)?.toInt() ?? 0;
+    if (!isSameDay && lastActive != null && !busy) {
+      final int staleCount = _parseNonNegativeInt(
+        data['myToday'] ?? data['personal_today_durood'],
+      );
       if (staleCount > 0) {
         final uid = _activeUid ?? _auth.currentUser?.uid;
         if (uid != null && uid != 'guest') {
@@ -659,14 +733,16 @@ class CounterService extends ChangeNotifier with WidgetsBindingObserver {
       }
     }
 
-    // 4. DUROOD POINTS (Guarded)
-    final int firestorePoints = ((data['duroodPoints'] ??
-        data['total_durood_points'] ??
-        data['durood_points'] ??
-        data['points']) as num?)?.toInt() ?? 0;
-
-    final int currentLocalPoints = _snapshot.duroodPoints;
-    final int effectivePoints = math.max(currentLocalPoints, firestorePoints);
+    // 4. DUROOD POINTS (authoritative when idle)
+    final int firestorePoints = _parseNonNegativeInt(
+      data['duroodPoints'] ??
+          data['total_durood_points'] ??
+          data['durood_points'] ??
+          data['points'],
+    );
+    final int effectivePoints = busy
+        ? math.max(_snapshot.duroodPoints, firestorePoints)
+        : firestorePoints;
 
     _updateSnapshot(CounterSnapshot(
       globalTotal: _snapshot.globalTotal,
@@ -693,14 +769,26 @@ class CounterService extends ChangeNotifier with WidgetsBindingObserver {
 
   Future<void> _resetGlobalTodayInFirestore(String todayStr) async {
     try {
-      final payload = {
-        'todayTotal': 0,
-        'today_count': 0,
-        'globalToday': 0,
-        'date': todayStr,
-        'updatedAt': FieldValue.serverTimestamp(),
-      };
-      await _firestore.collection('global_counter').doc('main').set(payload, SetOptions(merge: true));
+      final globalRef = _firestore.collection('global_counter').doc('main');
+      await _firestore.runTransaction((tx) async {
+        final snap = await tx.get(globalRef);
+        if (!snap.exists || snap.data() == null) return;
+        final data = snap.data()!;
+        final docDate = StreakHelper.toCalendarDateString(
+          data['date'] ?? data['last_reset_date'] ?? data['lastUpdatedDate'],
+        );
+        // Only roll over if today is strictly later than stored docDate.
+        if (docDate.isEmpty || todayStr.compareTo(docDate) <= 0) return;
+        final existingTotal = _parseNonNegativeInt(
+          data['globalTotal'] ?? data['total_count'] ?? data['totalCount'],
+        );
+        tx.set(globalRef, {
+          'globalTotal': existingTotal,
+          'todayTotal': 0,
+          'date': todayStr,
+          'updatedAt': FieldValue.serverTimestamp(),
+        });
+      });
     } catch (e) {
       if (kDebugMode) print('CounterService._resetGlobalTodayInFirestore error: $e');
     }
@@ -713,12 +801,24 @@ class CounterService extends ChangeNotifier with WidgetsBindingObserver {
   Future<void> submitDuroodCount({required int count}) async {
     if (count <= 0) return;
 
-    _lastTapTime = DateTime.now();
     final todayStr = _todayDateString;
+    if (_boundDailyDate != null && _boundDailyDate != todayStr) {
+      _checkMidnightReset();
+    }
+
+    final bool isGlobalPastDate = _lastKnownGlobalDate != null &&
+        _lastKnownGlobalDate!.isNotEmpty &&
+        todayStr.compareTo(_lastKnownGlobalDate!) > 0;
+    final int baseGlobalToday = isGlobalPastDate ? 0 : _snapshot.globalToday;
+    if (isGlobalPastDate) {
+      _lastKnownGlobalDate = todayStr;
+    }
+
+    _lastTapTime = DateTime.now();
     final int nextToday = _snapshot.personalToday + count;
     final int nextTotal = _snapshot.personalTotal + count;
     final int nextGlobalTotal = _snapshot.globalTotal + count;
-    final int nextGlobalToday = _snapshot.globalToday + count;
+    final int nextGlobalToday = baseGlobalToday + count;
     final int nextPoints = _snapshot.duroodPoints + count;
     final int nextStreak = _snapshot.currentStreak <= 0 ? 1 : _snapshot.currentStreak;
 
@@ -732,8 +832,9 @@ class CounterService extends ChangeNotifier with WidgetsBindingObserver {
       duroodPoints: nextPoints,
     ));
 
-    // 2. Accumulate into pending buffer
+    // 2. Accumulate into pending buffer & persist so offline crashes never drop counts
     _pendingBuffer += count;
+    unawaited(_persistPendingBuffer());
 
     // 3. Immediately persist to local storage (offline/crash resilient)
     final userKey = _todayKey;
@@ -750,109 +851,220 @@ class CounterService extends ChangeNotifier with WidgetsBindingObserver {
       _prefs?.setInt('${_keyStreak}_$uid', nextStreak);
       _prefs?.setInt('${_keyPoints}_$uid', nextPoints);
     }
-    _prefs?.setInt('$_prefixMyDurood$todayStr', nextToday);
-    _prefs?.setInt('$_prefixMyTodayLegacy$todayStr', nextToday);
     _prefs?.setString(_keyMyDuroodDate, todayStr);
-    _prefs?.setInt(_keyStreak, nextStreak);
-    _prefs?.setInt(_keyPoints, nextPoints);
 
     // 4. Debounce Firestore writes: resets timer on every tap, commits 650ms after the last tap
     _debounceTimer?.cancel();
     _debounceTimer = Timer(_debounceDuration, () => _commitPendingBuffer());
   }
 
-  /// Commits all accumulated pending counts to Firestore via FieldValue.increment.
+  /// Commits all accumulated pending counts atomically inside a Firestore transaction.
   Future<void> _commitPendingBuffer() async {
     final int diff = _pendingBuffer;
     if (diff <= 0) return;
+    final int epochAtStart = _resetEpoch;
 
     // Move pending buffer into in-flight before the async network call
     _inFlightBuffer += diff;
     _pendingBuffer = 0;
+    _retryTimer?.cancel();
+    _retryTimer = null;
 
     try {
-      await _flushBufferToFirestore(diff);
-      _inFlightBuffer = math.max(0, _inFlightBuffer - diff);
-      _saveToStorage();
+      final committed = await _flushBufferToFirestore(diff);
+      if (_resetEpoch == epochAtStart) {
+        _inFlightBuffer = math.max(0, _inFlightBuffer - diff);
+        unawaited(_persistPendingBuffer());
+        if (committed != null && _inFlightBuffer == 0) {
+          final remainingPending = _pendingBuffer;
+          _updateSnapshot(CounterSnapshot(
+            globalTotal: committed.globalTotal + remainingPending,
+            globalToday: committed.globalToday + remainingPending,
+            personalTotal: committed.personalTotal + remainingPending,
+            personalToday: committed.personalToday + remainingPending,
+            currentStreak: committed.currentStreak,
+            duroodPoints: committed.duroodPoints + remainingPending,
+          ));
+        }
+        _saveToStorage();
+      }
     } catch (e) {
       if (kDebugMode) print('CounterService._commitPendingBuffer error: $e');
-      // On error, restore diff into pending buffer so the next attempt will include it
-      _pendingBuffer += diff;
-      _inFlightBuffer = math.max(0, _inFlightBuffer - diff);
+      if (_resetEpoch == epochAtStart) {
+        // Restore diff into pending buffer and schedule retry so taps are not lost
+        _pendingBuffer += diff;
+        _inFlightBuffer = math.max(0, _inFlightBuffer - diff);
+        unawaited(_persistPendingBuffer());
+        if (!_isDisposed) {
+          _retryTimer?.cancel();
+          _retryTimer = Timer(const Duration(seconds: 5), () {
+            if (!_isDisposed && _pendingBuffer > 0) {
+              _commitPendingBuffer();
+            }
+          });
+        }
+      }
     }
   }
 
-  /// Atomically commits [diff] to Firestore using FieldValue.increment across all counter docs.
-  Future<void> _flushBufferToFirestore(int diff) async {
-    if (diff <= 0) return;
+  /// Atomically commits [diff] to Firestore inside a single transaction so globalTotal,
+  /// globalToday, myTotal, myToday, duroodPoints, and streak stay mathematically exact
+  /// across midnight rollovers, concurrent devices, and retries.
+  Future<CounterSnapshot?> _flushBufferToFirestore(int diff) async {
+    if (diff <= 0) return null;
     final todayStr = _todayDateString;
     final effectiveUid = _auth.currentUser?.uid ?? _activeUid;
-    final updatedStreak = _snapshot.currentStreak <= 0 ? 1 : _snapshot.currentStreak;
+    final bool hasAuthenticatedUser = effectiveUid != null && effectiveUid != 'guest';
+
+    // Keep Global Total strictly equal to the sum of all users' Durood.
+    if (!hasAuthenticatedUser) {
+      return null;
+    }
 
     try {
-      final batch = _firestore.batch();
-
-      // 1. Atomically increment Global Counters
       final globalRef = _firestore.collection('global_counter').doc('main');
-      final bool isGlobalNewDay = _lastKnownGlobalDate != null && _lastKnownGlobalDate != todayStr;
-      batch.set(
-        globalRef,
-        {
-          'globalTotal': FieldValue.increment(diff),
-          'total_count': FieldValue.increment(diff),
-          'totalCount': FieldValue.increment(diff),
-          'todayTotal': isGlobalNewDay ? _snapshot.globalToday : FieldValue.increment(diff),
-          'today_count': isGlobalNewDay ? _snapshot.globalToday : FieldValue.increment(diff),
-          'globalToday': isGlobalNewDay ? _snapshot.globalToday : FieldValue.increment(diff),
-          'date': todayStr,
-          'lastUpdated': FieldValue.serverTimestamp(),
+      final userRef = _firestore.collection('users').doc(effectiveUid);
+      final dailyStatRef = userRef.collection('daily_stats').doc(todayStr);
+
+      final committed = await _firestore.runTransaction<CounterSnapshot>((tx) async {
+        // 1. All reads before writes
+        final globalSnap = await tx.get(globalRef);
+        final userSnap = await tx.get(userRef);
+        final dailySnap = await tx.get(dailyStatRef);
+
+        final globalData = globalSnap.data();
+        final userData = userSnap.data();
+        final dailyData = dailySnap.data();
+
+        // 2. Global Counter calculation (canonical fields only)
+        final int existingGlobalTotal = _parseNonNegativeInt(
+          globalData?['globalTotal'] ?? globalData?['total_count'] ?? globalData?['totalCount'],
+        );
+        final int existingGlobalToday = _parseNonNegativeInt(
+          globalData?['todayTotal'] ?? globalData?['today_count'] ?? globalData?['globalToday'],
+        );
+        final String existingGlobalDate = StreakHelper.toCalendarDateString(
+          globalData?['date'] ?? globalData?['last_reset_date'] ?? globalData?['lastUpdatedDate'],
+        );
+
+        final int nextGlobalTotal = existingGlobalTotal + diff;
+        final int nextGlobalToday;
+        final String nextGlobalDate;
+
+        if (existingGlobalDate.isEmpty || todayStr.compareTo(existingGlobalDate) > 0) {
+          // New calendar day rollover: start Global Today strictly at diff
+          nextGlobalToday = diff;
+          nextGlobalDate = todayStr;
+        } else if (existingGlobalDate == todayStr) {
+          // Same day: exact increment
+          nextGlobalToday = existingGlobalToday + diff;
+          nextGlobalDate = todayStr;
+        } else {
+          // Device clock is behind existingGlobalDate: never regress date or wipe tomorrow's todayTotal
+          nextGlobalToday = existingGlobalToday;
+          nextGlobalDate = existingGlobalDate;
+        }
+
+        tx.set(globalRef, {
+          'globalTotal': nextGlobalTotal,
+          'todayTotal': nextGlobalToday,
+          'date': nextGlobalDate,
           'updatedAt': FieldValue.serverTimestamp(),
-        },
-        SetOptions(merge: true),
-      );
+        });
 
-      // 2. Atomically increment User Document & Daily Stats
-      if (effectiveUid != null && effectiveUid != 'guest') {
-        final userRef = _firestore.collection('users').doc(effectiveUid);
-        final dailyStatRef = userRef.collection('daily_stats').doc(todayStr);
+        // 3. User Total, Daily Stats & Streak calculation
+        final int existingMyTotal = _parseNonNegativeInt(
+          userData?['myTotal'] ??
+              userData?['personal_total_durood'] ??
+              userData?['total_durood_count'] ??
+              userData?['totalCount'] ??
+              userData?['totalDurood'],
+        );
+        final int existingPoints = _parseNonNegativeInt(
+          userData?['duroodPoints'] ??
+              userData?['total_durood_points'] ??
+              userData?['durood_points'] ??
+              userData?['points'],
+        );
+        final int storedStreak = _parseNonNegativeInt(
+          userData?['streak'] ?? userData?['current_streak'] ?? userData?['daily_streak'],
+        );
+        final int longestStreak = _parseNonNegativeInt(
+          userData?['longest_streak'] ?? userData?['best_streak'],
+        );
+        final dynamic lastActiveRaw = (userData?['lastStreakDate'] is String &&
+                (userData!['lastStreakDate'] as String).trim().isNotEmpty)
+            ? userData['lastStreakDate']
+            : (userData?['lastActiveDate'] ??
+                userData?['last_active_durood_date'] ??
+                userData?['lastDuroodDate']);
 
-        // Daily stats doc
-        batch.set(
+        final bool isUserSameDay = StreakHelper.isSameDay(lastActiveRaw, todayStr);
+        final int existingUserToday = isUserSameDay
+            ? _parseNonNegativeInt(
+                userData?['myToday'] ??
+                    userData?['todayDuroodCount'] ??
+                    userData?['personal_today_durood'] ??
+                    userData?['todayCount'],
+              )
+            : 0;
+        final int existingDailyToday = dailySnap.exists
+            ? _parseNonNegativeInt(
+                dailyData?['myToday'] ??
+                    dailyData?['todayDuroodCount'] ??
+                    dailyData?['todayCount'] ??
+                    dailyData?['count'],
+              )
+            : existingUserToday;
+
+        final int nextMyTotal = existingMyTotal + diff;
+        final int nextMyToday = existingDailyToday + diff;
+        final int nextPoints = existingPoints + diff;
+
+        final streakUpdate = StreakHelper.computeStreakOnDuroodRecitation(
+          currentStoredStreak: storedStreak,
+          longestStoredStreak: longestStreak,
+          lastActiveDate: lastActiveRaw,
+          todayDateStr: todayStr,
+        );
+        final int nextStreak = (streakUpdate['streak'] as num?)?.toInt() ?? 1;
+        final int nextLongest = (streakUpdate['longest_streak'] as num?)?.toInt() ??
+            math.max(longestStreak, nextStreak);
+
+        tx.set(
           dailyStatRef,
           {
-            'myToday': FieldValue.increment(diff),
-            'todayDuroodCount': FieldValue.increment(diff),
-            'todayCount': FieldValue.increment(diff),
-            'count': FieldValue.increment(diff),
+            'myToday': nextMyToday,
+            'todayDuroodCount': nextMyToday,
+            'todayCount': nextMyToday,
+            'count': nextMyToday,
             'date': todayStr,
             'updatedAt': FieldValue.serverTimestamp(),
           },
           SetOptions(merge: true),
         );
 
-        // Parent user doc:
-        // 'myTotal' and 'duroodPoints' increment across all time
-        // 'myToday' is strictly bound to today's personal count (_snapshot.personalToday)
-        batch.set(
+        tx.set(
           userRef,
           {
-            'myTotal': FieldValue.increment(diff),
-            'totalDurood': FieldValue.increment(diff),
-            'totalCount': FieldValue.increment(diff),
-            'personal_total_durood': FieldValue.increment(diff),
-            'myToday': _snapshot.personalToday,
-            'todayTotal': _snapshot.personalToday,
-            'todayCount': _snapshot.personalToday,
-            'todayDuroodCount': _snapshot.personalToday,
-            'personal_today_durood': _snapshot.personalToday,
-            'duroodPoints': FieldValue.increment(diff),
-            'totalPoints': FieldValue.increment(diff),
-            'points': FieldValue.increment(diff),
-            'durood_points': FieldValue.increment(diff),
-            'total_durood_points': FieldValue.increment(diff),
-            'streak': updatedStreak,
-            'current_streak': updatedStreak,
-            'currentStreak': updatedStreak,
+            'myTotal': nextMyTotal,
+            'totalDurood': nextMyTotal,
+            'totalCount': nextMyTotal,
+            'personal_total_durood': nextMyTotal,
+            'myToday': nextMyToday,
+            'todayTotal': nextMyToday,
+            'todayCount': nextMyToday,
+            'todayDuroodCount': nextMyToday,
+            'personal_today_durood': nextMyToday,
+            'duroodPoints': nextPoints,
+            'totalPoints': nextPoints,
+            'points': nextPoints,
+            'durood_points': nextPoints,
+            'total_durood_points': nextPoints,
+            'streak': nextStreak,
+            'current_streak': nextStreak,
+            'currentStreak': nextStreak,
+            'longest_streak': nextLongest,
             'lastStreakDate': todayStr,
             'lastActiveDate': todayStr,
             'lastDuroodDate': todayStr,
@@ -863,9 +1075,20 @@ class CounterService extends ChangeNotifier with WidgetsBindingObserver {
           },
           SetOptions(merge: true),
         );
-      }
 
-      await batch.commit();
+        return CounterSnapshot(
+          globalTotal: nextGlobalTotal,
+          globalToday: nextGlobalToday,
+          personalTotal: nextMyTotal,
+          personalToday: nextMyToday,
+          currentStreak: nextStreak,
+          duroodPoints: nextPoints,
+        );
+      });
+
+      _lastKnownGlobalDate = todayStr;
+      _hasDailySnapshotForToday = true;
+      return committed;
     } catch (e) {
       if (kDebugMode) print('CounterService._flushBufferToFirestore error: $e');
       rethrow;
@@ -927,12 +1150,16 @@ class CounterService extends ChangeNotifier with WidgetsBindingObserver {
   // ── Reset ───────────────────────────────────────────────────
 
   Future<void> resetPersonalToday() async {
+    _resetEpoch++;
     _lastResetTime = DateTime.now();
     _lastTapTime = null;
     _debounceTimer?.cancel();
     _debounceTimer = null;
+    _retryTimer?.cancel();
+    _retryTimer = null;
     _pendingBuffer = 0;
     _inFlightBuffer = 0;
+    unawaited(_persistPendingBuffer());
 
     final todayStr = _todayDateString;
     _updateSnapshot(_snapshot.copyWith(personalToday: 0));
@@ -976,6 +1203,7 @@ class CounterService extends ChangeNotifier with WidgetsBindingObserver {
     flushImmediately();
     _saveToStorage();
     _debounceTimer?.cancel();
+    _retryTimer?.cancel();
     _authSub?.cancel();
     _globalSub?.cancel();
     _userSub?.cancel();

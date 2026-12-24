@@ -28,6 +28,7 @@ class LanguageProvider extends ChangeNotifier {
   }
 
   Future<void> setLanguage(String languageCode) async {
+    if (languageCode != 'en' && languageCode != 'ur') return;
     if (_locale.languageCode == languageCode) return;
     _locale = Locale(languageCode);
     notifyListeners();

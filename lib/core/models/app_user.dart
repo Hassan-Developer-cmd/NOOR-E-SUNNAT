@@ -68,12 +68,11 @@ class AppUser {
         'total_recitations',
       ]) {
         if (rawData!.containsKey(key) && rawData![key] != null) {
-          final val = parseNumeric(rawData![key]);
-          if (val > 0) return val;
+          return parseNumeric(rawData![key]);
         }
       }
     }
-    return personalTotalDurood > 0 ? personalTotalDurood : totalCount;
+    return personalTotalDurood;
   }
 
   int get myToday {
@@ -95,8 +94,7 @@ class AppUser {
         'todayDuroodCount',
       ]) {
         if (rawData!.containsKey(key) && rawData![key] != null) {
-          final val = parseNumeric(rawData![key]);
-          if (val > 0) return val;
+          return parseNumeric(rawData![key]);
         }
       }
     }
@@ -116,13 +114,11 @@ class AppUser {
         'durood_points',
       ]) {
         if (rawData!.containsKey(key) && rawData![key] != null) {
-          final val = parseNumeric(rawData![key]);
-          if (val > 0) return val;
+          return parseNumeric(rawData![key]);
         }
       }
     }
-    if (totalDuroodPoints > 0) return totalDuroodPoints;
-    return 0;
+    return totalDuroodPoints;
   }
 
   int get points => duroodPoints;
@@ -139,8 +135,7 @@ class AppUser {
         'totalDurood',
       ]) {
         if (rawData!.containsKey(key) && rawData![key] != null) {
-          final val = parseNumeric(rawData![key]);
-          if (val > 0) return val;
+          return parseNumeric(rawData![key]);
         }
       }
     }

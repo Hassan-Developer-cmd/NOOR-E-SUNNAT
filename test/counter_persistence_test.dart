@@ -723,7 +723,7 @@ void main() {
 
       expect(globalTotal, 0);
       expect(NumberFormatter.formatCompact(globalTotal), '0');
-      expect(NumberFormatter.formatCompact(rawGlobalTotal), '100.0T');
+      expect(NumberFormatter.formatCompact(rawGlobalTotal), '100T');
       expect(prefs.containsKey('cached_global_total'), false);
     });
 

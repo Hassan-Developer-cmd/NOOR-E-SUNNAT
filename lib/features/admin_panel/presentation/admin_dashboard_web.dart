@@ -1,5 +1,6 @@
 import 'dart:convert';
 import 'package:cloud_firestore/cloud_firestore.dart';
+import 'package:firebase_auth/firebase_auth.dart';
 import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -19,6 +20,7 @@ import '../../home/presentation/widgets/event_card.dart';
 import 'widgets/campaign_popup_admin_tab.dart';
 import '../../../core/utils/image_compression_helper.dart';
 import '../../../core/utils/islamic_date_helper.dart';
+import '../../../core/utils/streak_helper.dart';
 
 
 
@@ -41,6 +43,7 @@ class _AdminDashboardWebState extends State<AdminDashboardWeb> {
   int _selectedNavIndex = 0;
   String _searchQuery = '';
   bool _isSeeding = false;
+  bool _isSyncingCounters = false;
   String _selectedMasailCategory = 'all';
   String _selectedAqaidCategory = 'all';
   String _selectedEventStatus = 'all';
@@ -49,6 +52,7 @@ class _AdminDashboardWebState extends State<AdminDashboardWeb> {
   String _selectedUserRoleFilter = 'all';
   bool _isUsersGridView = false;
   bool _showMobileSearch = false;
+  final Set<String> _updatingEventIds = {};
   final TextEditingController _searchController = TextEditingController();
 
   int _hijriDayOffset = 0;
@@ -497,10 +501,15 @@ class _AdminDashboardWebState extends State<AdminDashboardWeb> {
                     ? null
                     : () async {
                         setState(() => _isSeeding = true);
-                        await FirestoreSeeder.checkAndSeedFirestore();
-                        if (mounted) {
-                          setState(() => _isSeeding = false);
-                          _snack('Firestore Data Check Complete: All collections verified.');
+                        try {
+                          await FirestoreSeeder.checkAndSeedFirestore();
+                          if (mounted) {
+                            _snack('Firestore Data Check Complete: All collections verified.');
+                          }
+                        } catch (e) {
+                          if (mounted) _snack('Firestore verification error: $e');
+                        } finally {
+                          if (mounted) setState(() => _isSeeding = false);
                         }
                       },
                 icon: _isSeeding
@@ -517,6 +526,37 @@ class _AdminDashboardWebState extends State<AdminDashboardWeb> {
                   padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
                 ),
               ),
+              if (_selectedNavIndex == 0)
+                OutlinedButton.icon(
+                  onPressed: _isSyncingCounters
+                      ? null
+                      : () async {
+                          setState(() => _isSyncingCounters = true);
+                          try {
+                            final synced = await FirestoreSeeder.recalculateAndSyncGlobalCounter();
+                            if (mounted && synced.isNotEmpty) {
+                              _snack('Counters synced: Global Total ${_fmt(synced['globalTotal'] as int? ?? 0)}, Global Today ${_fmt(synced['todayTotal'] as int? ?? 0)}');
+                            }
+                          } catch (e) {
+                            if (mounted) _snack('Counter sync error: $e');
+                          } finally {
+                            if (mounted) setState(() => _isSyncingCounters = false);
+                          }
+                        },
+                  icon: _isSyncingCounters
+                      ? const SizedBox(
+                          width: 14,
+                          height: 14,
+                          child: CircularProgressIndicator(strokeWidth: 2, color: AppColors.primaryEmerald),
+                        )
+                      : const Icon(Icons.sync_rounded, size: 16),
+                  label: Text(_isSyncingCounters ? 'Syncing...' : 'Sync Counters', style: const TextStyle(fontSize: 12)),
+                  style: OutlinedButton.styleFrom(
+                    foregroundColor: AppColors.primaryEmerald,
+                    side: const BorderSide(color: AppColors.primaryEmerald),
+                    padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+                  ),
+                ),
               if (_selectedNavIndex != 0 && _selectedNavIndex != 6 && _selectedNavIndex != 7 && _selectedNavIndex != 8 && _selectedNavIndex != 9)
                 ElevatedButton.icon(
                   onPressed: () => _showAddModal(context),
@@ -558,10 +598,15 @@ class _AdminDashboardWebState extends State<AdminDashboardWeb> {
                     ? null
                     : () async {
                         setState(() => _isSeeding = true);
-                        await FirestoreSeeder.checkAndSeedFirestore();
-                        if (mounted) {
-                          setState(() => _isSeeding = false);
-                          _snack('Firestore Data Check Complete: All collections verified.');
+                        try {
+                          await FirestoreSeeder.checkAndSeedFirestore();
+                          if (mounted) {
+                            _snack('Firestore Data Check Complete: All collections verified.');
+                          }
+                        } catch (e) {
+                          if (mounted) _snack('Firestore verification error: $e');
+                        } finally {
+                          if (mounted) setState(() => _isSeeding = false);
                         }
                       },
                 icon: _isSeeding
@@ -577,6 +622,38 @@ class _AdminDashboardWebState extends State<AdminDashboardWeb> {
                   side: const BorderSide(color: AppColors.primaryEmerald),
                 ),
               ),
+              if (_selectedNavIndex == 0) ...[
+                const SizedBox(width: 12),
+                OutlinedButton.icon(
+                  onPressed: _isSyncingCounters
+                      ? null
+                      : () async {
+                          setState(() => _isSyncingCounters = true);
+                          try {
+                            final synced = await FirestoreSeeder.recalculateAndSyncGlobalCounter();
+                            if (mounted && synced.isNotEmpty) {
+                              _snack('Counters synced: Global Total ${_fmt(synced['globalTotal'] as int? ?? 0)}, Global Today ${_fmt(synced['todayTotal'] as int? ?? 0)}');
+                            }
+                          } catch (e) {
+                            if (mounted) _snack('Counter sync error: $e');
+                          } finally {
+                            if (mounted) setState(() => _isSyncingCounters = false);
+                          }
+                        },
+                  icon: _isSyncingCounters
+                      ? const SizedBox(
+                          width: 14,
+                          height: 14,
+                          child: CircularProgressIndicator(strokeWidth: 2, color: AppColors.primaryEmerald),
+                        )
+                      : const Icon(Icons.sync_rounded, size: 18),
+                  label: Text(_isSyncingCounters ? 'Syncing...' : 'Sync Counters'),
+                  style: OutlinedButton.styleFrom(
+                    foregroundColor: AppColors.primaryEmerald,
+                    side: const BorderSide(color: AppColors.primaryEmerald),
+                  ),
+                ),
+              ],
               if (_selectedNavIndex != 0 && _selectedNavIndex != 6 && _selectedNavIndex != 7 && _selectedNavIndex != 8 && _selectedNavIndex != 9) ...[
                 const SizedBox(width: 12),
                 ElevatedButton.icon(
@@ -604,8 +681,10 @@ class _AdminDashboardWebState extends State<AdminDashboardWeb> {
           stream: _globalCounterStream,
           builder: (context, snap) {
             final rawDoc = snap.data?.data();
-            final todayStr = DateTime.now().toIso8601String().split('T')[0];
-            final docDate = (rawDoc?['date'] ?? rawDoc?['last_reset_date'] ?? rawDoc?['lastUpdatedDate'])?.toString().split('T')[0];
+            final todayStr = StreakHelper.getTodayDateString();
+            final docDate = StreakHelper.toCalendarDateString(
+              rawDoc?['date'] ?? rawDoc?['last_reset_date'] ?? rawDoc?['lastUpdatedDate'],
+            );
             final isSameDay = docDate == todayStr;
 
             // Total Durood: strictly bound to global_counter/main -> globalTotal
@@ -619,7 +698,12 @@ class _AdminDashboardWebState extends State<AdminDashboardWeb> {
             return StreamBuilder<List<EventModel>>(
               stream: _eventsStream,
               builder: (context, eventSnap) {
-                final activeEventsCount = eventSnap.data?.length ?? 0;
+                final activeEventsCount = (eventSnap.data ?? [])
+                    .where((e) {
+                      final s = e.status.trim().toLowerCase();
+                      return s != 'completed' && s != 'cancelled';
+                    })
+                    .length;
 
                 final cards = [
                   _kpiCardContent('Total Users', _fmt(totalUsers), Icons.people_alt_rounded, AppColors.primaryEmerald),
@@ -1380,7 +1464,7 @@ class _AdminDashboardWebState extends State<AdminDashboardWeb> {
                             child: const Row(
                               children: [
                                 SizedBox(width: 140, child: Text('ARRANGEMENT', style: TextStyle(fontWeight: FontWeight.w700, fontSize: 11, color: Color(0xFF64748B)))),
-                                SizedBox(width: 240, child: Text('EVENT TITLE & LOCATION', style: TextStyle(fontWeight: FontWeight.w700, fontSize: 11, color: Color(0xFF64748B)))),
+                                SizedBox(width: 260, child: Text('EVENT TITLE & LOCATION', style: TextStyle(fontWeight: FontWeight.w700, fontSize: 11, color: Color(0xFF64748B)))),
                                 SizedBox(width: 160, child: Text('DATE & TIME', style: TextStyle(fontWeight: FontWeight.w700, fontSize: 11, color: Color(0xFF64748B)))),
                                 SizedBox(width: 140, child: Text('STATUS', style: TextStyle(fontWeight: FontWeight.w700, fontSize: 11, color: Color(0xFF64748B)))),
                                 SizedBox(width: 120, child: Text('ACTIONS', style: TextStyle(fontWeight: FontWeight.w700, fontSize: 11, color: Color(0xFF64748B)))),
@@ -1490,11 +1574,11 @@ class _AdminDashboardWebState extends State<AdminDashboardWeb> {
                                                 height: 44,
                                                 color: const Color(0xFF0F3E2E),
                                                 child: (e.imageBase64 != null && e.imageBase64!.trim().isNotEmpty)
-                                                    ? Image.memory(
-                                                        base64Decode(e.imageBase64!.trim()),
+                                                    ? _safeBase64Image(
+                                                        e.imageBase64!.trim(),
                                                         fit: BoxFit.cover,
                                                         alignment: Alignment.center,
-                                                        errorBuilder: (context, error, stackTrace) => const Center(
+                                                        fallback: const Center(
                                                           child: Icon(Icons.event, color: Colors.white60, size: 20),
                                                         ),
                                                       )
@@ -1609,12 +1693,22 @@ class _AdminDashboardWebState extends State<AdminDashboardWeb> {
                                                   ),
                                                 );
                                               }).toList(),
-                                              onChanged: (newStatus) async {
-                                                if (newStatus != null && newStatus != e.status) {
-                                                  await AdminService.updateEventStatus(e.id, newStatus, currentEvent: e);
-                                                  _snack('Event status updated to $newStatus! Notification emitted.');
-                                                }
-                                              },
+                                              onChanged: _updatingEventIds.contains(e.id)
+                                                  ? null
+                                                  : (newStatus) async {
+                                                      if (newStatus == null || newStatus == e.status) return;
+                                                      setState(() => _updatingEventIds.add(e.id));
+                                                      try {
+                                                        await AdminService.updateEventStatus(e.id, newStatus, currentEvent: e);
+                                                        if (mounted) {
+                                                          _snack('Event status updated to $newStatus!');
+                                                        }
+                                                      } finally {
+                                                        if (mounted) {
+                                                          setState(() => _updatingEventIds.remove(e.id));
+                                                        }
+                                                      }
+                                                    },
                                             ),
                                           ),
                                         ),
@@ -1950,8 +2044,8 @@ class _AdminDashboardWebState extends State<AdminDashboardWeb> {
                   const SizedBox(width: 8),
                   Expanded(
                     child: Text(
-                      _searchQuery.isNotEmpty
-                          ? 'Showing search results for "$_searchQuery". Clear search to reorganize the complete list.'
+                      (_searchQuery.isNotEmpty || _selectedMasailCategory != 'all')
+                          ? 'Filtered view active — clear search & select "All" category to reorder the full list safely.'
                           : 'Drag items using the grip button (⠿) on the left to reorder. The custom order persists automatically.',
                       style: const TextStyle(
                         fontSize: 12,
@@ -1978,6 +2072,7 @@ class _AdminDashboardWebState extends State<AdminDashboardWeb> {
             // Reorderable List Table
             _MasailReorderableListView(
               items: filtered,
+              reorderEnabled: _searchQuery.isEmpty && _selectedMasailCategory == 'all',
               onEdit: (m) => _showEditMasailModal(context, m),
               onDelete: (m) => _confirmDelete(context, () => AdminService.deleteMasail(m.id)),
               statusChip: _statusChip,
@@ -2080,8 +2175,8 @@ class _AdminDashboardWebState extends State<AdminDashboardWeb> {
                   const SizedBox(width: 8),
                   Expanded(
                     child: Text(
-                      _searchQuery.isNotEmpty
-                          ? 'Showing search results for "$_searchQuery". Clear search to reorganize the complete list.'
+                      (_searchQuery.isNotEmpty || _selectedAqaidCategory != 'all')
+                          ? 'Filtered view active — clear search & select "All" category to reorder the full list safely.'
                           : 'Drag items using the grip button (⠿) on the left to reorder. The custom order persists automatically.',
                       style: const TextStyle(
                         fontSize: 12,
@@ -2108,6 +2203,7 @@ class _AdminDashboardWebState extends State<AdminDashboardWeb> {
             // Reorderable List Table
             _AqaidReorderableListView(
               items: filtered,
+              reorderEnabled: _searchQuery.isEmpty && _selectedAqaidCategory == 'all',
               onEdit: (a) => _showEditAqaidModal(context, a),
               onDelete: (a) => _confirmDelete(context, () => AdminService.deleteAqaid(a.id)),
               statusChip: _statusChip,
@@ -3063,10 +3159,17 @@ class _AdminDashboardWebState extends State<AdminDashboardWeb> {
               ),
               const SizedBox(width: 6),
               TextButton(
-                onPressed: () async {
-                  await AdminService.toggleAdminStatus(u.userId, u.isAdmin);
-                  _snack('Role updated for ${u.username}');
-                },
+                onPressed: () => _confirmDelete(
+                  context,
+                  () async {
+                    await AdminService.toggleAdminStatus(u.userId, u.isAdmin);
+                    if (mounted) _snack('Role updated for ${u.username}');
+                  },
+                  customTitle: u.isAdmin ? 'Revoke Admin Role' : 'Grant Admin Role',
+                  customMessage: u.isAdmin
+                      ? 'Are you sure you want to revoke admin privileges from ${u.username}?'
+                      : 'Are you sure you want to grant full admin privileges to ${u.username}?',
+                ),
                 style: TextButton.styleFrom(
                   padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 6),
                   minimumSize: Size.zero,
@@ -3464,12 +3567,21 @@ class _AdminDashboardWebState extends State<AdminDashboardWeb> {
                                       u.isAdmin ? AppColors.goldDark : AppColors.primaryEmerald,
                                     ),
                                     OutlinedButton.icon(
-                                      onPressed: () async {
+                                      onPressed: () {
                                         Navigator.pop(ctx);
-                                        await AdminService.toggleAdminStatus(u.userId, u.isAdmin);
-                                        if (mounted) {
-                                          _snack('Role updated for ${u.username}');
-                                        }
+                                        _confirmDelete(
+                                          context,
+                                          () async {
+                                            await AdminService.toggleAdminStatus(u.userId, u.isAdmin);
+                                            if (mounted) {
+                                              _snack('Role updated for ${u.username}');
+                                            }
+                                          },
+                                          customTitle: u.isAdmin ? 'Revoke Admin Role' : 'Grant Admin Role',
+                                          customMessage: u.isAdmin
+                                              ? 'Are you sure you want to revoke admin privileges from ${u.username}?'
+                                              : 'Are you sure you want to grant full admin privileges to ${u.username}?',
+                                        );
                                       },
                                       icon: Icon(
                                         u.isAdmin ? Icons.remove_moderator_rounded : Icons.add_moderator_rounded,
@@ -3571,7 +3683,12 @@ class _AdminDashboardWebState extends State<AdminDashboardWeb> {
                                     borderRadius: BorderRadius.circular(10),
                                   ),
                                   child: SelectableText(
-                                    const JsonEncoder.withIndent('  ').convert(
+                                    JsonEncoder.withIndent('  ', (nonEncodable) {
+                                      if (nonEncodable is Timestamp) {
+                                        return nonEncodable.toDate().toIso8601String();
+                                      }
+                                      return nonEncodable.toString();
+                                    }).convert(
                                       u.rawData!.map((k, v) {
                                         if (v is Timestamp) return MapEntry(k, v.toDate().toIso8601String());
                                         if (k == 'profileImageBase64' && v is String && v.length > 60) {
@@ -3663,7 +3780,11 @@ class _AdminDashboardWebState extends State<AdminDashboardWeb> {
                 ),
                 child: ClipOval(
                   child: memoryBytes != null
-                      ? Image.memory(memoryBytes, fit: BoxFit.cover)
+                      ? Image.memory(
+                          memoryBytes,
+                          fit: BoxFit.cover,
+                          errorBuilder: (context, error, stackTrace) => _buildAvatarLetterFallback(initial, 120),
+                        )
                       : (u.photoUrl.trim().isNotEmpty
                           ? Image.network(u.photoUrl.trim(), fit: BoxFit.cover, errorBuilder: (context, error, stackTrace) => _buildAvatarLetterFallback(initial, 120))
                           : _buildAvatarLetterFallback(initial, 120)),
@@ -3801,10 +3922,17 @@ class _AdminDashboardWebState extends State<AdminDashboardWeb> {
           )),
           DataCell(
             TextButton.icon(
-              onPressed: () async {
-                await AdminService.toggleAdminStatus(u.userId, u.isAdmin);
-                _snack('Role updated for ${u.username}');
-              },
+              onPressed: () => _confirmDelete(
+                context,
+                () async {
+                  await AdminService.toggleAdminStatus(u.userId, u.isAdmin);
+                  if (mounted) _snack('Role updated for ${u.username}');
+                },
+                customTitle: u.isAdmin ? 'Revoke Admin Role' : 'Grant Admin Role',
+                customMessage: u.isAdmin
+                    ? 'Are you sure you want to revoke admin privileges from ${u.username}?'
+                    : 'Are you sure you want to grant full admin privileges to ${u.username}?',
+              ),
               icon: Icon(
                 u.isAdmin ? Icons.remove_moderator_rounded : Icons.add_moderator_rounded,
                 size: 14,
@@ -4058,12 +4186,11 @@ class _AdminDashboardWebState extends State<AdminDashboardWeb> {
                               child: Stack(
                                 fit: StackFit.expand,
                                 children: [
-                                  Image.memory(
-                                    base64Decode(imageBase64!.trim()),
+                                  _safeBase64Image(
+                                    imageBase64!.trim(),
                                     fit: BoxFit.cover,
                                     alignment: Alignment.center,
-                                    filterQuality: FilterQuality.medium,
-                                    errorBuilder: (context, error, stackTrace) => const Center(
+                                    fallback: const Center(
                                       child: Text('Corrupt Image Data', style: TextStyle(color: Colors.white70, fontSize: 12)),
                                     ),
                                   ),
@@ -4506,12 +4633,11 @@ class _AdminDashboardWebState extends State<AdminDashboardWeb> {
                               child: Stack(
                                 fit: StackFit.expand,
                                 children: [
-                                  Image.memory(
-                                    base64Decode(imageBase64!.trim()),
+                                  _safeBase64Image(
+                                    imageBase64!.trim(),
                                     fit: BoxFit.cover,
                                     alignment: Alignment.center,
-                                    filterQuality: FilterQuality.medium,
-                                    errorBuilder: (context, error, stackTrace) => const Center(
+                                    fallback: const Center(
                                       child: Text('Corrupt Image Data', style: TextStyle(color: Colors.white70, fontSize: 12)),
                                     ),
                                   ),
@@ -5047,9 +5173,11 @@ class _AdminDashboardWebState extends State<AdminDashboardWeb> {
     final citUrC = TextEditingController();
     final imgC = TextEditingController();
     String type = 'hadith';
+    bool isSaving = false;
 
     showDialog(
       context: context,
+      barrierDismissible: false,
       builder: (ctx) => StatefulBuilder(
         builder: (ctx, setModal) {
           final isHadithType = type == 'hadith';
@@ -5135,38 +5263,66 @@ class _AdminDashboardWebState extends State<AdminDashboardWeb> {
               ),
             ),
             actions: [
-              TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('Cancel')),
+              TextButton(
+                onPressed: isSaving ? null : () => Navigator.pop(ctx),
+                child: const Text('Cancel'),
+              ),
               ElevatedButton(
-                onPressed: () async {
-                  await AdminService.addDailyContent(DailyContentModel(
-                    id: '',
-                    type: type,
-                    title: titleC.text.trim(),
-                    titleUr: titleUrC.text.trim(),
-                    arabicText: arabicC.text.trim(),
-                    content: contentC.text.trim(),
-                    contentUr: contentUrC.text.trim(),
-                    citation: citC.text.trim(),
-                    citationUr: citUrC.text.trim(),
-                    imageUrl: imgC.text.trim(),
-                    isActive: true,
-                    isTopicOfTheDay: isTopicType,
-                  ));
-                  if (ctx.mounted) {
-                    Navigator.pop(ctx);
-                    final typeLabel = isTopicType
-                        ? 'Topic of the Day'
-                        : (isAyatType ? 'Daily Ayat' : 'Daily Hadith');
-                    _snack('$typeLabel saved successfully!');
-                  }
-                },
-                child: const Text('Save Entry'),
+                onPressed: isSaving
+                    ? null
+                    : () async {
+                        if (contentC.text.trim().isEmpty &&
+                            contentUrC.text.trim().isEmpty &&
+                            arabicC.text.trim().isEmpty) {
+                          _snack('Please enter content text (English, Urdu, or Arabic).');
+                          return;
+                        }
+                        setModal(() => isSaving = true);
+                        try {
+                          await AdminService.addDailyContent(DailyContentModel(
+                            id: '',
+                            type: type,
+                            title: titleC.text.trim(),
+                            titleUr: titleUrC.text.trim(),
+                            arabicText: arabicC.text.trim(),
+                            content: contentC.text.trim(),
+                            contentUr: contentUrC.text.trim(),
+                            citation: citC.text.trim(),
+                            citationUr: citUrC.text.trim(),
+                            imageUrl: imgC.text.trim(),
+                            isActive: true,
+                            isTopicOfTheDay: isTopicType,
+                          ));
+                          if (ctx.mounted) {
+                            Navigator.pop(ctx);
+                            final typeLabel = isTopicType
+                                ? 'Topic of the Day'
+                                : (isAyatType ? 'Daily Ayat' : 'Daily Hadith');
+                            _snack('$typeLabel saved successfully!');
+                          }
+                        } catch (e) {
+                          if (ctx.mounted) {
+                            setModal(() => isSaving = false);
+                            _snack('Error saving entry: $e');
+                          }
+                        }
+                      },
+                child: Text(isSaving ? 'Saving...' : 'Save Entry'),
               ),
             ],
           );
         },
       ),
-    );
+    ).whenComplete(() {
+      titleC.dispose();
+      titleUrC.dispose();
+      arabicC.dispose();
+      contentC.dispose();
+      contentUrC.dispose();
+      citC.dispose();
+      citUrC.dispose();
+      imgC.dispose();
+    });
   }
 
   void _showEditDailyContentModal(BuildContext context, DailyContentModel item) {
@@ -5178,10 +5334,16 @@ class _AdminDashboardWebState extends State<AdminDashboardWeb> {
     final citC = TextEditingController(text: item.citation);
     final citUrC = TextEditingController(text: item.citationUr);
     final imgC = TextEditingController(text: item.imageUrl);
-    String type = item.type;
+    // Normalize legacy snake_case type so DropdownButtonFormField never asserts on unknown value.
+    String type = item.type == 'topic_of_the_day' ? 'topicOfTheDay' : item.type;
+    if (!const {'hadith', 'ayat', 'topicOfTheDay'}.contains(type)) {
+      type = 'hadith';
+    }
+    bool isSaving = false;
 
     showDialog(
       context: context,
+      barrierDismissible: false,
       builder: (ctx) => StatefulBuilder(
         builder: (ctx, setModal) {
           final isHadithType = type == 'hadith';
@@ -5263,45 +5425,75 @@ class _AdminDashboardWebState extends State<AdminDashboardWeb> {
               TextButton.icon(
                 icon: const Icon(Icons.delete_outline_rounded, size: 16, color: Colors.red),
                 label: const Text('Delete', style: TextStyle(color: Colors.red)),
-                onPressed: () {
-                  Navigator.pop(ctx);
-                  _confirmDelete(
-                    context,
-                    () => AdminService.deleteDailyContent(item.id),
-                    customTitle: 'Delete Content Entry',
-                    customMessage: 'Are you sure you want to delete this entry?',
-                  );
-                },
+                onPressed: isSaving
+                    ? null
+                    : () {
+                        Navigator.pop(ctx);
+                        _confirmDelete(
+                          context,
+                          () => AdminService.deleteDailyContent(item.id),
+                          customTitle: 'Delete Content Entry',
+                          customMessage: 'Are you sure you want to delete this entry?',
+                        );
+                      },
               ),
               const SizedBox(width: 8),
-              TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('Cancel')),
+              TextButton(
+                onPressed: isSaving ? null : () => Navigator.pop(ctx),
+                child: const Text('Cancel'),
+              ),
               ElevatedButton(
-                onPressed: () async {
-                  await AdminService.updateDailyContent(item.id, {
-                    'type': type,
-                    'title': titleC.text.trim(),
-                    'title_ur': titleUrC.text.trim(),
-                    'arabic_text': arabicC.text.trim(),
-                    'content': contentC.text.trim(),
-                    'content_ur': contentUrC.text.trim(),
-                    'citation': citC.text.trim(),
-                    'citation_ur': citUrC.text.trim(),
-                    'image_url': imgC.text.trim(),
-                    'is_active': true,
-                    'is_topic_of_the_day': isTopicType,
-                  });
-                  if (ctx.mounted) {
-                    Navigator.pop(ctx);
-                    _snack('Daily content updated successfully!');
-                  }
-                },
-                child: const Text('Update Entry'),
+                onPressed: isSaving
+                    ? null
+                    : () async {
+                        if (contentC.text.trim().isEmpty &&
+                            contentUrC.text.trim().isEmpty &&
+                            arabicC.text.trim().isEmpty) {
+                          _snack('Please enter content text (English, Urdu, or Arabic).');
+                          return;
+                        }
+                        setModal(() => isSaving = true);
+                        try {
+                          await AdminService.updateDailyContent(item.id, {
+                            'type': type,
+                            'title': titleC.text.trim(),
+                            'title_ur': titleUrC.text.trim(),
+                            'arabic_text': arabicC.text.trim(),
+                            'content': contentC.text.trim(),
+                            'content_ur': contentUrC.text.trim(),
+                            'citation': citC.text.trim(),
+                            'citation_ur': citUrC.text.trim(),
+                            'image_url': imgC.text.trim(),
+                            'is_active': true,
+                            'is_topic_of_the_day': isTopicType,
+                          });
+                          if (ctx.mounted) {
+                            Navigator.pop(ctx);
+                            _snack('Daily content updated successfully!');
+                          }
+                        } catch (e) {
+                          if (ctx.mounted) {
+                            setModal(() => isSaving = false);
+                            _snack('Error updating entry: $e');
+                          }
+                        }
+                      },
+                child: Text(isSaving ? 'Updating...' : 'Update Entry'),
               ),
             ],
           );
         },
       ),
-    );
+    ).whenComplete(() {
+      titleC.dispose();
+      titleUrC.dispose();
+      arabicC.dispose();
+      contentC.dispose();
+      contentUrC.dispose();
+      citC.dispose();
+      citUrC.dispose();
+      imgC.dispose();
+    });
   }
 
 
@@ -5314,9 +5506,11 @@ class _AdminDashboardWebState extends State<AdminDashboardWeb> {
     final bodyUrC = TextEditingController();
     String type = 'broadcast';
     String target = 'all_users';
+    bool isSending = false;
 
     showDialog(
       context: context,
+      barrierDismissible: false,
       builder: (ctx) => StatefulBuilder(
         builder: (ctx, setModal) => AlertDialog(
           shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
@@ -5344,7 +5538,7 @@ class _AdminDashboardWebState extends State<AdminDashboardWeb> {
                     DropdownMenuItem(value: 'event_announcement', child: Text('🕌 Event / Program Update (پروگرام کی اطلاع)')),
                     DropdownMenuItem(value: 'daily_reminder', child: Text('📿 Daily Salawat Reminder (درود کی یاد دہانی)')),
                   ],
-                  onChanged: (v) => setModal(() => type = v ?? 'broadcast'),
+                  onChanged: isSending ? null : (v) => setModal(() => type = v ?? 'broadcast'),
                 ),
                 const SizedBox(height: 12),
                 DropdownButtonFormField<String>(
@@ -5354,7 +5548,7 @@ class _AdminDashboardWebState extends State<AdminDashboardWeb> {
                     DropdownMenuItem(value: 'all_users', child: Text('All Users (تمام موبائل صارفین)')),
                     DropdownMenuItem(value: 'active_today', child: Text('Active Users Today (آج کے فعال صارفین)')),
                   ],
-                  onChanged: (v) => setModal(() => target = v ?? 'all_users'),
+                  onChanged: isSending ? null : (v) => setModal(() => target = v ?? 'all_users'),
                 ),
                 const SizedBox(height: 12),
                 _field(titleC, 'Notification Title (English)', hintText: 'e.g. Special Milad Gathering Tonight!'),
@@ -5368,51 +5562,83 @@ class _AdminDashboardWebState extends State<AdminDashboardWeb> {
             ),
           ),
           actions: [
-            TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('Cancel')),
+            TextButton(
+              onPressed: isSending ? null : () => Navigator.pop(ctx),
+              child: const Text('Cancel'),
+            ),
             ElevatedButton.icon(
-              icon: const Icon(Icons.send_rounded, size: 16),
-              label: const Text('Send Broadcast to Mobile Users'),
+              icon: isSending
+                  ? const SizedBox(
+                      width: 14,
+                      height: 14,
+                      child: CircularProgressIndicator(strokeWidth: 2, color: Colors.white),
+                    )
+                  : const Icon(Icons.send_rounded, size: 16),
+              label: Text(isSending ? 'Sending...' : 'Send Broadcast to Mobile Users'),
               style: ElevatedButton.styleFrom(
                 backgroundColor: AppColors.primaryEmerald,
                 foregroundColor: Colors.white,
                 padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 10),
               ),
-              onPressed: () async {
-                if (titleC.text.trim().isEmpty || bodyC.text.trim().isEmpty) {
-                  _snack('Please fill out both notification title and message body.');
-                  return;
-                }
-                final fcmResult = await AdminService.sendNotification(
-                  title: titleC.text.trim(),
-                  titleUr: titleUrC.text.trim().isNotEmpty ? titleUrC.text.trim() : titleC.text.trim(),
-                  body: bodyC.text.trim(),
-                  bodyUr: bodyUrC.text.trim().isNotEmpty ? bodyUrC.text.trim() : bodyC.text.trim(),
-                  type: type,
-                  target: target,
-                );
-                if (ctx.mounted) {
-                  Navigator.pop(ctx);
-                  if (fcmResult == 'fcm_v1_success' || fcmResult == 'fcm_sent_success') {
-                    _snack('Push notification broadcasted successfully to all users! 🚀 (Google FCM v1 Network Push Sent)');
-                  } else {
-                    _snack('Notification broadcasted and saved to database! 📢');
-                  }
-                }
-              },
+              onPressed: isSending
+                  ? null
+                  : () async {
+                      if (titleC.text.trim().isEmpty || bodyC.text.trim().isEmpty) {
+                        _snack('Please fill out both notification title and message body.');
+                        return;
+                      }
+                      setModal(() => isSending = true);
+                      try {
+                        final fcmResult = await AdminService.sendNotification(
+                          title: titleC.text.trim(),
+                          titleUr: titleUrC.text.trim().isNotEmpty ? titleUrC.text.trim() : titleC.text.trim(),
+                          body: bodyC.text.trim(),
+                          bodyUr: bodyUrC.text.trim().isNotEmpty ? bodyUrC.text.trim() : bodyC.text.trim(),
+                          type: type,
+                          target: target,
+                        );
+                        if (!ctx.mounted) return;
+                        if (fcmResult == 'empty_ignored') {
+                          setModal(() => isSending = false);
+                          _snack('Please fill out both notification title and message body.');
+                          return;
+                        }
+                        Navigator.pop(ctx);
+                        if (fcmResult == 'duplicate_ignored') {
+                          _snack('Duplicate notification ignored — already dispatched.');
+                        } else if (fcmResult == 'fcm_v1_success') {
+                          _snack('Push notification sent once successfully! 🚀');
+                        } else {
+                          _snack('Notification saved to database. 📢');
+                        }
+                      } catch (e) {
+                        if (ctx.mounted) {
+                          setModal(() => isSending = false);
+                          _snack('Error sending notification: $e');
+                        }
+                      }
+                    },
             ),
           ],
         ),
       ),
-    );
+    ).whenComplete(() {
+      titleC.dispose();
+      titleUrC.dispose();
+      bodyC.dispose();
+      bodyUrC.dispose();
+    });
   }
 
 
 
   void _showAnswerQuestionModal(BuildContext context, QuestionModel q) {
     final answerC = TextEditingController(text: q.answer ?? '');
+    bool isSending = false;
 
     showDialog(
       context: context,
+      barrierDismissible: false,
       builder: (ctx) => StatefulBuilder(
         builder: (ctx, setModal) => AlertDialog(
           shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
@@ -5521,45 +5747,76 @@ class _AdminDashboardWebState extends State<AdminDashboardWeb> {
             TextButton.icon(
               icon: const Icon(Icons.delete_outline_rounded, size: 16, color: Colors.red),
               label: const Text('Delete Question', style: TextStyle(color: Colors.red)),
-              onPressed: () {
-                Navigator.pop(ctx);
-                _confirmDelete(
-                  context,
-                  () => AdminService.deleteQuestion(q.id),
-                  customTitle: 'Delete Question',
-                  customMessage: 'Are you sure you want to delete this question from the portal? This action cannot be undone.',
-                );
-              },
+              onPressed: isSending
+                  ? null
+                  : () {
+                      Navigator.pop(ctx);
+                      _confirmDelete(
+                        context,
+                        () => AdminService.deleteQuestion(q.id),
+                        customTitle: 'Delete Question',
+                        customMessage: 'Are you sure you want to delete this question from the portal? This action cannot be undone.',
+                      );
+                    },
             ),
             const SizedBox(width: 8),
-            TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('Cancel')),
+            TextButton(
+              onPressed: isSending ? null : () => Navigator.pop(ctx),
+              child: const Text('Cancel'),
+            ),
             ElevatedButton.icon(
-              icon: const Icon(Icons.send_rounded, size: 16),
-              label: const Text('Save & Send Answer'),
+              icon: isSending
+                  ? const SizedBox(
+                      width: 14,
+                      height: 14,
+                      child: CircularProgressIndicator(strokeWidth: 2, color: Colors.white),
+                    )
+                  : const Icon(Icons.send_rounded, size: 16),
+              label: Text(isSending ? 'Sending...' : 'Save & Send Answer'),
               style: ElevatedButton.styleFrom(
                 backgroundColor: AppColors.primaryEmerald,
                 foregroundColor: Colors.white,
               ),
-              onPressed: () async {
-                if (answerC.text.trim().isEmpty) {
-                  _snack('Please write an answer before submitting.');
-                  return;
-                }
-                await AdminService.answerQuestion(
-                  questionId: q.id,
-                  answer: answerC.text.trim(),
-                  answeredBy: 'Super Admin',
-                );
-                if (ctx.mounted) {
-                  Navigator.pop(ctx);
-                  _snack('Answer saved and notification sent to ${q.userName}!');
-                }
-              },
+              onPressed: isSending
+                  ? null
+                  : () async {
+                      if (answerC.text.trim().isEmpty) {
+                        _snack('Please write an answer before submitting.');
+                        return;
+                      }
+                      setModal(() => isSending = true);
+                      try {
+                        final currentAdmin = FirebaseAuth.instance.currentUser;
+                        final adminLabel = (currentAdmin?.displayName?.trim().isNotEmpty == true)
+                            ? currentAdmin!.displayName!.trim()
+                            : (currentAdmin?.email?.trim().isNotEmpty == true
+                                ? currentAdmin!.email!.trim()
+                                : 'Admin');
+                        final notified = await AdminService.answerQuestion(
+                          questionId: q.id,
+                          answer: answerC.text.trim(),
+                          answeredBy: adminLabel,
+                        );
+                        if (ctx.mounted) {
+                          Navigator.pop(ctx);
+                          _snack(
+                            notified
+                                ? 'Answer saved and notification sent once to ${q.userName}!'
+                                : 'Answer saved (no duplicate notification sent).',
+                          );
+                        }
+                      } catch (e) {
+                        if (ctx.mounted) {
+                          setModal(() => isSending = false);
+                          _snack('Error saving answer: $e');
+                        }
+                      }
+                    },
             ),
           ],
         ),
       ),
-    );
+    ).whenComplete(() => answerC.dispose());
   }
 
   void _confirmDelete(
@@ -5568,25 +5825,45 @@ class _AdminDashboardWebState extends State<AdminDashboardWeb> {
     String? customTitle,
     String? customMessage,
   }) {
+    bool isDeleting = false;
     showDialog(
       context: context,
-      builder: (ctx) => AlertDialog(
-        title: Text(customTitle ?? 'Confirm Delete'),
-        content: Text(customMessage ?? 'Are you sure you want to delete this entry? This action cannot be undone.'),
-        actions: [
-          TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('Cancel')),
-          ElevatedButton(
-            style: ElevatedButton.styleFrom(backgroundColor: Colors.red),
-            onPressed: () async {
-              await onDelete();
-              if (ctx.mounted) {
-                Navigator.pop(ctx);
-                _snack('Entry deleted.');
-              }
-            },
-            child: const Text('Delete', style: TextStyle(color: Colors.white)),
-          ),
-        ],
+      barrierDismissible: false,
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, setModal) => AlertDialog(
+          title: Text(customTitle ?? 'Confirm Delete'),
+          content: Text(customMessage ?? 'Are you sure you want to delete this entry? This action cannot be undone.'),
+          actions: [
+            TextButton(
+              onPressed: isDeleting ? null : () => Navigator.pop(ctx),
+              child: const Text('Cancel'),
+            ),
+            ElevatedButton(
+              style: ElevatedButton.styleFrom(backgroundColor: Colors.red),
+              onPressed: isDeleting
+                  ? null
+                  : () async {
+                      setModal(() => isDeleting = true);
+                      try {
+                        await onDelete();
+                        if (ctx.mounted) {
+                          Navigator.pop(ctx);
+                          _snack('Entry permanently deleted.');
+                        }
+                      } catch (e) {
+                        if (ctx.mounted) {
+                          setModal(() => isDeleting = false);
+                          _snack('Error deleting entry: $e');
+                        }
+                      }
+                    },
+              child: Text(
+                isDeleting ? 'Deleting...' : 'Delete',
+                style: const TextStyle(color: Colors.white),
+              ),
+            ),
+          ],
+        ),
       ),
     );
   }
@@ -5697,25 +5974,27 @@ class _AdminDashboardWebState extends State<AdminDashboardWeb> {
 
   bool _isRtlText(String s) {
     if (s.isEmpty) return false;
-    final lower = s.toLowerCase();
-    if (lower.contains('urdu') ||
-        lower.contains('اردو') ||
-        lower.contains('arabic') ||
-        lower.contains('عربی') ||
-        lower.contains('matn') ||
-        lower.contains('متن') ||
-        lower.contains('ترجمہ') ||
-        lower.contains('جواب') ||
-        lower.contains('حدیث') ||
-        lower.contains('آیت') ||
-        lower.contains('تفصیل') ||
-        lower.contains('مسئلہ') ||
-        lower.contains('سوال') ||
-        lower.contains('fatwa') ||
-        lower.contains('فتاوی')) {
-      return true;
+    final cleaned = s.replaceAll(RegExp(r'[\uFDFA\uFDFB]'), '');
+    return RegExp(r'[\u0600-\u06FF\u0750-\u077F\uFB50-\uFDFF\uFE70-\uFEFF]').hasMatch(cleaned);
+  }
+
+  Widget _safeBase64Image(
+    String rawBase64, {
+    BoxFit fit = BoxFit.cover,
+    Alignment alignment = Alignment.center,
+    required Widget fallback,
+  }) {
+    try {
+      final clean = rawBase64.contains(',') ? rawBase64.split(',').last.trim() : rawBase64.trim();
+      return Image.memory(
+        base64Decode(clean),
+        fit: fit,
+        alignment: alignment,
+        errorBuilder: (context, error, stackTrace) => fallback,
+      );
+    } catch (_) {
+      return fallback;
     }
-    return RegExp(r'[\u0600-\u06FF\u0750-\u077F\uFB50-\uFDFF\uFE70-\uFEFF]').hasMatch(s);
   }
 
   Widget _field(
@@ -6106,12 +6385,14 @@ class _AdminDashboardWebState extends State<AdminDashboardWeb> {
 
 class _MasailReorderableListView extends StatefulWidget {
   final List<MasailItemModel> items;
+  final bool reorderEnabled;
   final ValueChanged<MasailItemModel> onEdit;
   final ValueChanged<MasailItemModel> onDelete;
   final Widget Function(String, Color, Color) statusChip;
 
   const _MasailReorderableListView({
     required this.items,
+    this.reorderEnabled = true,
     required this.onEdit,
     required this.onDelete,
     required this.statusChip,
@@ -6140,9 +6421,19 @@ class _MasailReorderableListViewState extends State<_MasailReorderableListView> 
   }
 
   Future<void> _onReorder(int oldIndex, int newIndex) async {
+    if (!widget.reorderEnabled) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text('Clear filters/search to reorder the complete Masail list safely.'),
+          backgroundColor: Colors.orange,
+        ),
+      );
+      return;
+    }
     if (newIndex > oldIndex) {
       newIndex -= 1;
     }
+    final previous = List<MasailItemModel>.from(_localItems);
     setState(() {
       final moved = _localItems.removeAt(oldIndex);
       _localItems.insert(newIndex, moved);
@@ -6154,6 +6445,7 @@ class _MasailReorderableListViewState extends State<_MasailReorderableListView> 
       await AdminService.reorderMasail(docIds);
     } catch (e) {
       if (mounted) {
+        setState(() => _localItems = previous);
         ScaffoldMessenger.of(context).showSnackBar(
           SnackBar(
             content: Text('Failed to save Masail order: $e'),
@@ -6451,12 +6743,14 @@ class _MasailReorderableListViewState extends State<_MasailReorderableListView> 
 
 class _AqaidReorderableListView extends StatefulWidget {
   final List<AqaidItemModel> items;
+  final bool reorderEnabled;
   final ValueChanged<AqaidItemModel> onEdit;
   final ValueChanged<AqaidItemModel> onDelete;
   final Widget Function(String, Color, Color) statusChip;
 
   const _AqaidReorderableListView({
     required this.items,
+    this.reorderEnabled = true,
     required this.onEdit,
     required this.onDelete,
     required this.statusChip,
@@ -6485,9 +6779,19 @@ class _AqaidReorderableListViewState extends State<_AqaidReorderableListView> {
   }
 
   Future<void> _onReorder(int oldIndex, int newIndex) async {
+    if (!widget.reorderEnabled) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text('Clear filters/search to reorder the complete Aqaid list safely.'),
+          backgroundColor: Colors.orange,
+        ),
+      );
+      return;
+    }
     if (newIndex > oldIndex) {
       newIndex -= 1;
     }
+    final previous = List<AqaidItemModel>.from(_localItems);
     setState(() {
       final moved = _localItems.removeAt(oldIndex);
       _localItems.insert(newIndex, moved);
@@ -6499,6 +6803,7 @@ class _AqaidReorderableListViewState extends State<_AqaidReorderableListView> {
       await AdminService.reorderAqaid(docIds);
     } catch (e) {
       if (mounted) {
+        setState(() => _localItems = previous);
         ScaffoldMessenger.of(context).showSnackBar(
           SnackBar(
             content: Text('Failed to save Aqaid order: $e'),

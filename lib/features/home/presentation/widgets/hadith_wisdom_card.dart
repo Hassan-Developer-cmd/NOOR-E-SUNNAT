@@ -84,76 +84,75 @@ class DailyHadithCard extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    return Container(
-      width: double.infinity,
-      decoration: BoxDecoration(
-        color: Colors.white,
-        borderRadius: BorderRadius.circular(16),
-        border: Border.all(
-          color: AppColors.primaryEmerald.withValues(alpha: 0.2),
-          width: 1.0,
-        ),
-        boxShadow: [
-          BoxShadow(
-            color: AppColors.primaryEmerald.withValues(alpha: 0.07),
-            blurRadius: 12,
-            offset: const Offset(0, 4),
-          ),
-        ],
-      ),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          // Header Bar
-          Container(
-            padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
-            decoration: const BoxDecoration(
-              gradient: LinearGradient(
-                colors: [Color(0xFF0A4D2E), Color(0xFF0F5132)],
-                begin: Alignment.topLeft,
-                end: Alignment.bottomRight,
-              ),
-              borderRadius: BorderRadius.only(
-                topLeft: Radius.circular(15),
-                topRight: Radius.circular(15),
-              ),
+    return StreamBuilder<List<DailyContentModel>>(
+      stream: ContentService.dailyHadithsStream,
+      builder: (context, snap) {
+        final list = snap.data;
+        if (list == null || list.isEmpty) {
+          return const SizedBox.shrink();
+        }
+        final item = list.first;
+        final title = item.getTitle(isUrdu);
+        final content = item.getContent(isUrdu);
+        final citation = item.getCitation(isUrdu);
+        final arabic = item.arabicText;
+
+        return Container(
+          width: double.infinity,
+          decoration: BoxDecoration(
+            color: Colors.white,
+            borderRadius: BorderRadius.circular(16),
+            border: Border.all(
+              color: AppColors.primaryEmerald.withValues(alpha: 0.2),
+              width: 1.0,
             ),
-            child: Row(
-              children: [
-                const Icon(Icons.menu_book_rounded, size: 18, color: AppColors.goldBright),
-                const SizedBox(width: 8),
-                Expanded(
-                  child: Text(
-                    isUrdu ? 'آج کی حدیث' : 'HADEES OF THE DAY',
-                    style: const TextStyle(
-                      fontSize: 13,
-                      fontWeight: FontWeight.w800,
-                      color: AppColors.goldBright,
-                      letterSpacing: 0.8,
-                    ),
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
+            boxShadow: [
+              BoxShadow(
+                color: AppColors.primaryEmerald.withValues(alpha: 0.07),
+                blurRadius: 12,
+                offset: const Offset(0, 4),
+              ),
+            ],
+          ),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              // Header Bar
+              Container(
+                padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
+                decoration: const BoxDecoration(
+                  gradient: LinearGradient(
+                    colors: [Color(0xFF0A4D2E), Color(0xFF0F5132)],
+                    begin: Alignment.topLeft,
+                    end: Alignment.bottomRight,
+                  ),
+                  borderRadius: BorderRadius.only(
+                    topLeft: Radius.circular(15),
+                    topRight: Radius.circular(15),
                   ),
                 ),
-              ],
-            ),
-          ),
+                child: Row(
+                  children: [
+                    const Icon(Icons.menu_book_rounded, size: 18, color: AppColors.goldBright),
+                    const SizedBox(width: 8),
+                    Expanded(
+                      child: Text(
+                        isUrdu ? 'آج کی حدیث' : 'HADEES OF THE DAY',
+                        style: const TextStyle(
+                          fontSize: 13,
+                          fontWeight: FontWeight.w800,
+                          color: AppColors.goldBright,
+                          letterSpacing: 0.8,
+                        ),
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
 
-          // Content Stream
-          StreamBuilder<List<DailyContentModel>>(
-            stream: ContentService.dailyHadithsStream,
-            builder: (context, snap) {
-              final list = (snap.data != null && snap.data!.isNotEmpty)
-                  ? snap.data!
-                  : [ContentService.defaultHadith];
-              final item = list.first;
-
-              final title = item.getTitle(isUrdu);
-              final content = item.getContent(isUrdu);
-              final citation = item.getCitation(isUrdu);
-              final arabic = item.arabicText;
-
-              return Padding(
+              Padding(
                 padding: const EdgeInsets.all(12.0),
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.start,
@@ -295,11 +294,11 @@ class DailyHadithCard extends StatelessWidget {
                     ],
                   ],
                 ),
-              );
-            },
+              ),
+            ],
           ),
-        ],
-      ),
+        );
+      },
     );
   }
 }
@@ -317,76 +316,75 @@ class DailyAyatCard extends StatelessWidget {
     const tealLight = Color(0xFFF0F9FF);
     const tealBorder = Color(0xFFBAE6FD);
 
-    return Container(
-      width: double.infinity,
-      decoration: BoxDecoration(
-        color: Colors.white,
-        borderRadius: BorderRadius.circular(16),
-        border: Border.all(
-          color: tealPrimary.withValues(alpha: 0.2),
-          width: 1.0,
-        ),
-        boxShadow: [
-          BoxShadow(
-            color: tealPrimary.withValues(alpha: 0.07),
-            blurRadius: 12,
-            offset: const Offset(0, 4),
-          ),
-        ],
-      ),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          // Header Bar
-          Container(
-            padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
-            decoration: const BoxDecoration(
-              gradient: LinearGradient(
-                colors: [Color(0xFF0B4659), Color(0xFF0D5C75)],
-                begin: Alignment.topLeft,
-                end: Alignment.bottomRight,
-              ),
-              borderRadius: BorderRadius.only(
-                topLeft: Radius.circular(15),
-                topRight: Radius.circular(15),
-              ),
+    return StreamBuilder<List<DailyContentModel>>(
+      stream: ContentService.dailyAyatsStream,
+      builder: (context, snap) {
+        final list = snap.data;
+        if (list == null || list.isEmpty) {
+          return const SizedBox.shrink();
+        }
+        final item = list.first;
+        final title = item.getTitle(isUrdu);
+        final content = item.getContent(isUrdu);
+        final citation = item.getCitation(isUrdu);
+        final arabic = item.arabicText;
+
+        return Container(
+          width: double.infinity,
+          decoration: BoxDecoration(
+            color: Colors.white,
+            borderRadius: BorderRadius.circular(16),
+            border: Border.all(
+              color: tealPrimary.withValues(alpha: 0.2),
+              width: 1.0,
             ),
-            child: Row(
-              children: [
-                const Icon(Icons.auto_awesome, size: 18, color: Color(0xFF7DD3FC)),
-                const SizedBox(width: 8),
-                Expanded(
-                  child: Text(
-                    isUrdu ? 'آج کی آیت' : 'AYAT OF THE DAY',
-                    style: const TextStyle(
-                      fontSize: 13,
-                      fontWeight: FontWeight.w800,
-                      color: Color(0xFFE0F2FE),
-                      letterSpacing: 0.8,
-                    ),
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
+            boxShadow: [
+              BoxShadow(
+                color: tealPrimary.withValues(alpha: 0.07),
+                blurRadius: 12,
+                offset: const Offset(0, 4),
+              ),
+            ],
+          ),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              // Header Bar
+              Container(
+                padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
+                decoration: const BoxDecoration(
+                  gradient: LinearGradient(
+                    colors: [Color(0xFF0B4659), Color(0xFF0D5C75)],
+                    begin: Alignment.topLeft,
+                    end: Alignment.bottomRight,
+                  ),
+                  borderRadius: BorderRadius.only(
+                    topLeft: Radius.circular(15),
+                    topRight: Radius.circular(15),
                   ),
                 ),
-              ],
-            ),
-          ),
+                child: Row(
+                  children: [
+                    const Icon(Icons.auto_awesome, size: 18, color: Color(0xFF7DD3FC)),
+                    const SizedBox(width: 8),
+                    Expanded(
+                      child: Text(
+                        isUrdu ? 'آج کی آیت' : 'AYAT OF THE DAY',
+                        style: const TextStyle(
+                          fontSize: 13,
+                          fontWeight: FontWeight.w800,
+                          color: Color(0xFFE0F2FE),
+                          letterSpacing: 0.8,
+                        ),
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
 
-          // Content Stream
-          StreamBuilder<List<DailyContentModel>>(
-            stream: ContentService.dailyAyatsStream,
-            builder: (context, snap) {
-              final list = (snap.data != null && snap.data!.isNotEmpty)
-                  ? snap.data!
-                  : [ContentService.defaultAyat];
-              final item = list.first;
-
-              final title = item.getTitle(isUrdu);
-              final content = item.getContent(isUrdu);
-              final citation = item.getCitation(isUrdu);
-              final arabic = item.arabicText;
-
-              return Padding(
+              Padding(
                 padding: const EdgeInsets.all(12.0),
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.start,
@@ -527,11 +525,11 @@ class DailyAyatCard extends StatelessWidget {
                     ],
                   ],
                 ),
-              );
-            },
+              ),
+            ],
           ),
-        ],
-      ),
+        );
+      },
     );
   }
 }
@@ -557,76 +555,75 @@ class _TopicOfTheDayCardState extends State<TopicOfTheDayCard> {
     const goldLight = Color(0xFFFEF3C7);
     const goldBorder = Color(0xFFFDE68A);
 
-    return Container(
-      width: double.infinity,
-      decoration: BoxDecoration(
-        color: Colors.white,
-        borderRadius: BorderRadius.circular(16),
-        border: Border.all(
-          color: AppColors.accentGold.withValues(alpha: 0.5),
-          width: 1.2,
-        ),
-        boxShadow: [
-          BoxShadow(
-            color: AppColors.accentGold.withValues(alpha: 0.12),
-            blurRadius: 14,
-            offset: const Offset(0, 4),
-          ),
-        ],
-      ),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          // Header Bar
-          Container(
-            padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
-            decoration: const BoxDecoration(
-              gradient: LinearGradient(
-                colors: [Color(0xFF78350F), Color(0xFF92400E), Color(0xFFB45309)],
-                begin: Alignment.topLeft,
-                end: Alignment.bottomRight,
-              ),
-              borderRadius: BorderRadius.only(
-                topLeft: Radius.circular(15),
-                topRight: Radius.circular(15),
-              ),
+    return StreamBuilder<List<DailyContentModel>>(
+      stream: ContentService.topicsOfTheDayStream,
+      builder: (context, snap) {
+        final list = snap.data;
+        if (list == null || list.isEmpty) {
+          return const SizedBox.shrink();
+        }
+        final item = list.first;
+        final title = item.getTitle(isUrdu);
+        final content = item.getContent(isUrdu);
+        final citation = item.getCitation(isUrdu);
+        final arabic = item.arabicText;
+
+        return Container(
+          width: double.infinity,
+          decoration: BoxDecoration(
+            color: Colors.white,
+            borderRadius: BorderRadius.circular(16),
+            border: Border.all(
+              color: AppColors.accentGold.withValues(alpha: 0.5),
+              width: 1.2,
             ),
-            child: Row(
-              children: [
-                const Icon(Icons.star_rounded, size: 19, color: Color(0xFFFEF08A)),
-                const SizedBox(width: 8),
-                Expanded(
-                  child: Text(
-                    isUrdu ? 'آج کا موضوع' : 'TOPIC OF THE DAY',
-                    style: const TextStyle(
-                      fontSize: 13,
-                      fontWeight: FontWeight.w800,
-                      color: Color(0xFFFEF3C7),
-                      letterSpacing: 0.8,
-                    ),
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
+            boxShadow: [
+              BoxShadow(
+                color: AppColors.accentGold.withValues(alpha: 0.12),
+                blurRadius: 14,
+                offset: const Offset(0, 4),
+              ),
+            ],
+          ),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              // Header Bar
+              Container(
+                padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
+                decoration: const BoxDecoration(
+                  gradient: LinearGradient(
+                    colors: [Color(0xFF78350F), Color(0xFF92400E), Color(0xFFB45309)],
+                    begin: Alignment.topLeft,
+                    end: Alignment.bottomRight,
+                  ),
+                  borderRadius: BorderRadius.only(
+                    topLeft: Radius.circular(15),
+                    topRight: Radius.circular(15),
                   ),
                 ),
-              ],
-            ),
-          ),
+                child: Row(
+                  children: [
+                    const Icon(Icons.star_rounded, size: 19, color: Color(0xFFFEF08A)),
+                    const SizedBox(width: 8),
+                    Expanded(
+                      child: Text(
+                        isUrdu ? 'آج کا موضوع' : 'TOPIC OF THE DAY',
+                        style: const TextStyle(
+                          fontSize: 13,
+                          fontWeight: FontWeight.w800,
+                          color: Color(0xFFFEF3C7),
+                          letterSpacing: 0.8,
+                        ),
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
 
-          // Content Stream
-          StreamBuilder<List<DailyContentModel>>(
-            stream: ContentService.topicsOfTheDayStream,
-            builder: (context, snap) {
-              final list = (snap.data != null && snap.data!.isNotEmpty)
-                  ? snap.data!
-                  : [ContentService.defaultTopicOfTheDay];
-              final item = list.first;
-
-              final title = item.getTitle(isUrdu);
-              final content = item.getContent(isUrdu);
-              final citation = item.getCitation(isUrdu);
-              final arabic = item.arabicText;
-
-              return Padding(
+              Padding(
                 padding: const EdgeInsets.all(12.0),
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.start,
@@ -822,11 +819,11 @@ class _TopicOfTheDayCardState extends State<TopicOfTheDayCard> {
                     ),
                   ],
                 ),
-              );
-            },
+              ),
+            ],
           ),
-        ],
-      ),
+        );
+      },
     );
   }
 }

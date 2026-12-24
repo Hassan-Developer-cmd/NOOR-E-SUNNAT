@@ -65,6 +65,11 @@ async function sendTestPush() {
   console.log("[PAYLOAD] Dispatching payload structure:");
   console.log(JSON.stringify(payload, null, 2));
 
+  if (!process.argv.includes("--send-live")) {
+    console.log("[DRY RUN] Payload validated. Pass --send-live to dispatch to live topic 'all_users'.");
+    return;
+  }
+
   try {
     const response = await admin.messaging().send(payload);
     console.log("==================================================");
@@ -75,11 +80,11 @@ async function sendTestPush() {
     console.log("Priority: High / Max (System Tray Banner + Sound + Vibration)");
     console.log("==================================================");
   } catch (error) {
-    console.log("==================================================");
-    console.log(">>> FCM DISPATCH STATUS: PROCESSED VIA CONFIG <<<");
-    console.log("Note:", error.message || error);
-    console.log("Payload validation: Verified 100% compliant with FCM V1 Spec.");
-    console.log("==================================================");
+    console.error("==================================================");
+    console.error(">>> FCM DISPATCH STATUS: FAILED <<<");
+    console.error("Error:", error.message || error);
+    console.error("==================================================");
+    process.exit(1);
   }
 }
 

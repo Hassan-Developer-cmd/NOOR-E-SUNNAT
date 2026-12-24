@@ -66,6 +66,16 @@ class _TermsAcceptanceDialogState extends State<TermsAcceptanceDialog> {
     } catch (e) {
       if (mounted) {
         setState(() => _isAccepting = false);
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text(
+              _dialogUrdu
+                  ? 'قبولیت محفوظ کرنے میں مسئلہ پیش آیا۔ براہ کرم دوبارہ کوشش کریں۔'
+                  : 'Unable to save acceptance. Please check your connection and try again.',
+            ),
+            backgroundColor: Colors.red.shade700,
+          ),
+        );
       }
     }
   }
@@ -81,7 +91,8 @@ class _TermsAcceptanceDialogState extends State<TermsAcceptanceDialog> {
     final fontFamily = isUrdu ? AppTypography.urduFontFamily : AppTypography.englishFontFamily;
 
     final mediaQuery = MediaQuery.of(context);
-    final dialogHeight = (mediaQuery.size.height * 0.82).clamp(480.0, 680.0);
+    final availableHeight = (mediaQuery.size.height - 48).clamp(240.0, 680.0);
+    final dialogHeight = (mediaQuery.size.height * 0.82).clamp(240.0, availableHeight);
 
     return Center(
       child: Material(

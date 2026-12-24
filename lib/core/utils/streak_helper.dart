@@ -42,14 +42,14 @@ class StreakHelper {
     return toCalendarDateString(ref);
   }
 
-  /// Returns yesterday's ISO calendar date string: "YYYY-MM-DD".
+  /// Returns yesterday's ISO calendar date string: "YYYY-MM-DD" (DST-safe via UTC calendar date).
   static String getYesterdayDateString([DateTime? referenceDate]) {
     final ref = referenceDate ?? DateTime.now();
-    final yesterday = ref.subtract(const Duration(days: 1));
+    final yesterday = DateTime.utc(ref.year, ref.month, ref.day - 1);
     return toCalendarDateString(yesterday);
   }
 
-  /// Calculates calendar days difference: (toDate - fromDate).
+  /// Calculates calendar days difference: (toDate - fromDate) (DST-safe via UTC).
   /// Returns 999999 if either date string is invalid.
   static int calendarDaysDifference(dynamic fromDate, dynamic toDate) {
     try {
@@ -58,8 +58,8 @@ class StreakHelper {
       if (s1.isEmpty || s2.isEmpty) return 999999;
       final p1 = s1.split('-').map(int.parse).toList();
       final p2 = s2.split('-').map(int.parse).toList();
-      final d1 = DateTime(p1[0], p1[1], p1[2]);
-      final d2 = DateTime(p2[0], p2[1], p2[2]);
+      final d1 = DateTime.utc(p1[0], p1[1], p1[2]);
+      final d2 = DateTime.utc(p2[0], p2[1], p2[2]);
       return d2.difference(d1).inDays;
     } catch (_) {
       return 999999;

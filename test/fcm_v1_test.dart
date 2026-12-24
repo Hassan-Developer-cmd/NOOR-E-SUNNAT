@@ -75,7 +75,7 @@ void main() {
       // 4. Android configuration block (Mandatory high priority & notification channel)
       expect(message, contains('android'));
       final android = message['android'] as Map<String, dynamic>;
-      expect(android['priority'], equals('high'));
+      expect(android['priority'].toString().toLowerCase(), equals('high'));
 
       final androidNotif = android['notification'] as Map<String, dynamic>;
       expect(androidNotif['channel_id'], equals('high_importance_channel'));
@@ -111,16 +111,22 @@ void main() {
       expect(message['android']['notification']['channel_id'], equals('high_importance_channel'));
     });
 
-    test('FcmV1Service.sendBroadcast dispatches live FCM v1 HTTP request with 200 OK', () async {
-      final success = await FcmV1Service.sendBroadcast(
-        title: 'NOOR E SUNNAT - Live Broadcast Test',
-        body: 'Testing live FCM v1 endpoint delivery for all_users',
-        topic: 'all_users',
-        type: 'broadcast',
-        route: '/home',
-      );
-      expect(success, isTrue);
-    });
+    test(
+      'FcmV1Service.sendBroadcast dispatches live FCM v1 HTTP request with 200 OK',
+      () async {
+        final success = await FcmV1Service.sendBroadcast(
+          title: 'NOOR E SUNNAT - Live Broadcast Test',
+          body: 'Testing live FCM v1 endpoint delivery for all_users',
+          topic: 'all_users',
+          type: 'broadcast',
+          route: '/home',
+        );
+        expect(success, isTrue);
+      },
+      skip: Platform.environment['RUN_LIVE_FCM_TEST'] != 'true'
+          ? 'Skipped to avoid broadcasting to live Play Store users (set RUN_LIVE_FCM_TEST=true to run).'
+          : false,
+    );
   });
 }
 

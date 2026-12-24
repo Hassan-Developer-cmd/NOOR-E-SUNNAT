@@ -1196,34 +1196,38 @@ class ProfileSettingsSheets {
                           ),
                           onPressed: () {
                             Navigator.of(dialogCtx, rootNavigator: true).pop();
-                            ScaffoldMessenger.of(context).showSnackBar(
-                              SnackBar(
-                                content: Row(
-                                  children: [
-                                    const Icon(
-                                      Icons.star_rounded,
-                                      color: Color(0xFFFDE047),
-                                      size: 20,
-                                    ),
-                                    const SizedBox(width: 10),
-                                    Expanded(
-                                      child: Text(
-                                        lp.tr('rate_thank_you'),
-                                        style: const TextStyle(
-                                          color: Colors.white,
-                                          fontWeight: FontWeight.bold,
+                            if (selectedRating >= 4) {
+                              openPlayStore();
+                            } else {
+                              ScaffoldMessenger.of(context).showSnackBar(
+                                SnackBar(
+                                  content: Row(
+                                    children: [
+                                      const Icon(
+                                        Icons.star_rounded,
+                                        color: Color(0xFFFDE047),
+                                        size: 20,
+                                      ),
+                                      const SizedBox(width: 10),
+                                      Expanded(
+                                        child: Text(
+                                          lp.tr('rate_thank_you'),
+                                          style: const TextStyle(
+                                            color: Colors.white,
+                                            fontWeight: FontWeight.bold,
+                                          ),
                                         ),
                                       ),
-                                    ),
-                                  ],
+                                    ],
+                                  ),
+                                  backgroundColor: const Color(0xFF064E3B),
+                                  behavior: SnackBarBehavior.floating,
+                                  shape: RoundedRectangleBorder(
+                                    borderRadius: BorderRadius.circular(12),
+                                  ),
                                 ),
-                                backgroundColor: const Color(0xFF064E3B),
-                                behavior: SnackBarBehavior.floating,
-                                shape: RoundedRectangleBorder(
-                                  borderRadius: BorderRadius.circular(12),
-                                ),
-                              ),
-                            );
+                              );
+                            }
                           },
                           child: Text(
                             lp.tr('rate_submit_btn'),
@@ -1239,7 +1243,7 @@ class ProfileSettingsSheets {
           ),
         ),
       ),
-    );
+    ).whenComplete(() => commentController.dispose());
   }
 
   // ── 5. Terms and Privacy Policy Modal Sheet ───────────────────────────

@@ -29,13 +29,32 @@ class FirestoreSeeder {
         print('===========================================================');
       }
 
+      // Load persistent one-time seed state so deleting all items in a collection
+      // NEVER causes default items to reappear unless force == true.
+      final seedStateRef = _firestore.collection('app_config').doc('seed_state');
+      Map<String, dynamic> seedState = {};
+      if (!force) {
+        try {
+          final stateSnap = await seedStateRef.get();
+          if (stateSnap.exists && stateSnap.data() != null) {
+            seedState = stateSnap.data()!;
+          }
+        } catch (_) {}
+      }
+      final Map<String, dynamic> seedStateUpdates = {};
+
       // 1. Check & Seed Masail Entries
       final masailSnap = await _firestore.collection('masail_entries').get();
       final masailCount = masailSnap.docs.length;
       results['masail_entries']['count'] = masailCount;
 
-      if (masailCount > 0 && !force) {
-        results['masail_entries']['status'] = 'Skipped (Already has $masailCount docs)';
+      if ((masailCount > 0 || seedState['masail_initialized'] == true) && !force) {
+        results['masail_entries']['status'] = masailCount > 0
+            ? 'Skipped (Already has $masailCount docs)'
+            : 'Skipped (Previously initialized; deleted entries stay removed)';
+        if (seedState['masail_initialized'] != true) {
+          seedStateUpdates['masail_initialized'] = true;
+        }
       } else {
         final batch = _firestore.batch();
         for (var m in _initialMasailSeed) {
@@ -43,6 +62,7 @@ class FirestoreSeeder {
           batch.set(docRef, m.toMap(), SetOptions(merge: true));
         }
         await batch.commit();
+        seedStateUpdates['masail_initialized'] = true;
         results['masail_entries']['seeded'] = true;
         results['masail_entries']['status'] = 'Seeded ${_initialMasailSeed.length} items';
       }
@@ -52,8 +72,13 @@ class FirestoreSeeder {
       final aqaidCount = aqaidSnap.docs.length;
       results['aqaid_entries']['count'] = aqaidCount;
 
-      if (aqaidCount > 0 && !force) {
-        results['aqaid_entries']['status'] = 'Skipped (Already has $aqaidCount docs)';
+      if ((aqaidCount > 0 || seedState['aqaid_initialized'] == true) && !force) {
+        results['aqaid_entries']['status'] = aqaidCount > 0
+            ? 'Skipped (Already has $aqaidCount docs)'
+            : 'Skipped (Previously initialized; deleted entries stay removed)';
+        if (seedState['aqaid_initialized'] != true) {
+          seedStateUpdates['aqaid_initialized'] = true;
+        }
       } else {
         final batch = _firestore.batch();
         for (var a in _initialAqaidSeed) {
@@ -61,17 +86,24 @@ class FirestoreSeeder {
           batch.set(docRef, a.toMap(), SetOptions(merge: true));
         }
         await batch.commit();
+        seedStateUpdates['aqaid_initialized'] = true;
         results['aqaid_entries']['seeded'] = true;
         results['aqaid_entries']['status'] = 'Seeded ${_initialAqaidSeed.length} items';
       }
 
-      // 3. Check & Seed Daily Content
+      // 3. Check & Seed Daily Content (only on first-time setup or force == true)
       final dailySnap = await _firestore.collection('daily_content').get();
       final dailyCount = dailySnap.docs.length;
       results['daily_content']['count'] = dailyCount;
 
-      if (dailyCount > 0 && !force) {
-        results['daily_content']['status'] = 'Skipped (Already has $dailyCount docs)';
+      if ((dailyCount > 0 || seedState['daily_content_initialized'] == true) && !force) {
+        results['daily_content']['status'] = dailyCount > 0
+            ? 'Skipped (Already has $dailyCount docs)'
+            : 'Skipped (Previously initialized; deleted entries stay removed)';
+        if (seedState['daily_content_initialized'] != true) {
+          seedStateUpdates['daily_content_initialized'] = true;
+        }
+      } else {
         const defaultHadith = DailyContentModel(
           id: 'default_hadith',
           type: 'hadith',
@@ -83,7 +115,7 @@ class FirestoreSeeder {
           citation: 'Sahih Muslim (408)',
           citationUr: 'صحیح مسلم (۴۰۸)',
           isActive: true,
-          isTopicOfTheDay: true,
+          isTopicOfTheDay: false,
         );
 
         const defaultAyat = DailyContentModel(
@@ -97,7 +129,7 @@ class FirestoreSeeder {
           citation: 'Surah Al-Ahzab (33:56)',
           citationUr: 'سورۃ الاحزاب (۳۳:۵۶)',
           isActive: true,
-          isTopicOfTheDay: true,
+          isTopicOfTheDay: false,
         );
 
         final batch = _firestore.batch();
@@ -112,18 +144,23 @@ class FirestoreSeeder {
           SetOptions(merge: true),
         );
         await batch.commit();
+        seedStateUpdates['daily_content_initialized'] = true;
         results['daily_content']['seeded'] = true;
         results['daily_content']['status'] = 'Seeded default Hadith & Ayat';
       }
 
-
-      // 4. Check & Seed Events
+      // 4. Check & Seed Events (never re-seed after initialization unless force == true)
       final eventsSnap = await _firestore.collection('events').get();
       final eventsCount = eventsSnap.docs.length;
       results['events']['count'] = eventsCount;
 
-      if (eventsCount > 0 && !force) {
-        results['events']['status'] = 'Skipped (Already has $eventsCount docs)';
+      if ((eventsCount > 0 || seedState['events_initialized'] == true) && !force) {
+        results['events']['status'] = eventsCount > 0
+            ? 'Skipped (Already has $eventsCount docs)'
+            : 'Skipped (Previously initialized; deleted events stay removed)';
+        if (seedState['events_initialized'] != true) {
+          seedStateUpdates['events_initialized'] = true;
+        }
       } else {
         final batch = _firestore.batch();
         for (var e in _initialEventsSeed) {
@@ -131,8 +168,16 @@ class FirestoreSeeder {
           batch.set(docRef, e.toMap(), SetOptions(merge: true));
         }
         await batch.commit();
+        seedStateUpdates['events_initialized'] = true;
         results['events']['seeded'] = true;
         results['events']['status'] = 'Seeded ${_initialEventsSeed.length} events';
+      }
+
+      if (seedStateUpdates.isNotEmpty) {
+        seedStateUpdates['updated_at'] = FieldValue.serverTimestamp();
+        try {
+          await seedStateRef.set(seedStateUpdates, SetOptions(merge: true));
+        } catch (_) {}
       }
 
       // 5. Check & Seed Global Counter in 'global_counter/main'
@@ -154,19 +199,18 @@ class FirestoreSeeder {
       } else {
         final d = counterSnap.data();
         final currentTotal = d?['globalTotal'] ?? d?['total_count'];
-        // Purge corrupted values (e.g. 100000510003818, stale 125000, or redundant fields)
+        // Purge corrupted values (overflow > 1B or redundant legacy fields) without wiping legitimate counts.
         final hasCorruptedData = currentTotal == null ||
-            currentTotal == 125000 ||
-            (currentTotal is num && currentTotal > 1000000000) ||
+            (currentTotal is num && (currentTotal < 0 || currentTotal > 1000000000)) ||
             (d != null && (d.containsKey('total_count') || d.containsKey('todayDurood') || d.containsKey('today_count')));
 
         if (hasCorruptedData) {
           final todayStr = DateTime.now().toIso8601String().split('T').first;
-          final int cleanTotal = (currentTotal is num && currentTotal > 0 && currentTotal <= 1000000000 && currentTotal != 125000)
+          final int cleanTotal = (currentTotal is num && currentTotal >= 0 && currentTotal <= 1000000000)
               ? currentTotal.toInt()
               : 0;
           final rawToday = d?['todayTotal'] ?? d?['today_count'];
-          final int cleanToday = (rawToday is num && rawToday > 0 && rawToday <= 1000000000)
+          final int cleanToday = (rawToday is num && rawToday >= 0 && rawToday <= 1000000000)
               ? rawToday.toInt()
               : 0;
           await counterRef.set({
@@ -223,9 +267,9 @@ class FirestoreSeeder {
     }
   }
 
-  /// Aggregates all users' myTotal (or personal_total_durood) and today's Durood from Firestore
-  /// and writes clean, standardized baseline numbers into global_counter/main.
-  /// Overwrites the document completely to purge any corrupted/duplicate fields.
+  /// Aggregates all users' myTotal and today's Durood (preferring daily_stats/{today}
+  /// and falling back to users/{uid}.myToday when lastActiveDate matches today) from Firestore,
+  /// then writes clean canonical fields into global_counter/main.
   static Future<Map<String, dynamic>> recalculateAndSyncGlobalCounter() async {
     try {
       final todayStr = DateTime.now().toIso8601String().split('T').first;
@@ -235,12 +279,51 @@ class FirestoreSeeder {
 
       for (final doc in usersSnap.docs) {
         final data = doc.data();
-        final userTotal = ((data['myTotal'] ?? data['personal_total_durood'] ?? data['total_durood_count'] ?? data['total_count']) as num?)?.toInt() ?? 0;
-        aggregatedTotal += userTotal;
+        final rawUserTotal = ((data['myTotal'] ??
+                data['personal_total_durood'] ??
+                data['total_durood_count'] ??
+                data['totalCount'] ??
+                data['totalDurood']) as num?)
+                ?.toInt() ??
+            0;
+        if (rawUserTotal > 0 && rawUserTotal <= 1000000000) {
+          aggregatedTotal += rawUserTotal;
+        }
 
-        final lastActive = (data['lastActiveDate'] ?? data['last_active_durood_date'] ?? data['lastDuroodDate'])?.toString();
-        if (lastActive != null && lastActive.startsWith(todayStr)) {
-          final userToday = ((data['myToday'] ?? data['personal_today_durood'] ?? data['today_count']) as num?)?.toInt() ?? 0;
+        int userToday = 0;
+        bool hasDailyDoc = false;
+        try {
+          final dailyDoc = await doc.reference.collection('daily_stats').doc(todayStr).get();
+          if (dailyDoc.exists && dailyDoc.data() != null) {
+            hasDailyDoc = true;
+            final dailyData = dailyDoc.data()!;
+            userToday = ((dailyData['myToday'] ??
+                    dailyData['todayDuroodCount'] ??
+                    dailyData['todayCount'] ??
+                    dailyData['count']) as num?)
+                    ?.toInt() ??
+                0;
+          }
+        } catch (_) {}
+
+        if (!hasDailyDoc) {
+          final lastActive = (data['lastActiveDate'] ??
+                  data['lastStreakDate'] ??
+                  data['last_active_durood_date'] ??
+                  data['lastDuroodDate'])
+              ?.toString();
+          if (lastActive != null && lastActive.startsWith(todayStr)) {
+            userToday = ((data['myToday'] ??
+                    data['personal_today_durood'] ??
+                    data['todayDuroodCount'] ??
+                    data['todayCount'] ??
+                    data['today_count']) as num?)
+                    ?.toInt() ??
+                0;
+          }
+        }
+
+        if (userToday > 0 && userToday <= 1000000000) {
           aggregatedToday += userToday;
         }
       }
@@ -252,7 +335,7 @@ class FirestoreSeeder {
         'updatedAt': FieldValue.serverTimestamp(),
       };
 
-      // Strictly write only to global_counter/main without merge (wipes mock/corrupted fields)
+      // Strictly write only canonical fields to global_counter/main without merge
       await _firestore.collection('global_counter').doc('main').set(payload);
       return payload;
     } on FirebaseException catch (e) {
@@ -284,33 +367,36 @@ class FirestoreSeeder {
         results['legacy_counters_deleted'] = false;
       }
 
-      // 2. Standardize all user documents in users/{userId}
+      // 2. Standardize all user documents in users/{userId} (chunked <= 400 per WriteBatch)
       final usersSnap = await _firestore.collection('users').get();
-      final batch = _firestore.batch();
       int userUpdates = 0;
+      const chunkSize = 400;
 
-      for (final doc in usersSnap.docs) {
-        final data = doc.data();
-        final myTotal = ((data['myTotal'] ?? data['personal_total_durood'] ?? data['totalCount']) as num?)?.toInt() ?? 0;
-        final streak = ((data['streak'] ?? data['current_streak']) as num?)?.toInt() ?? 0;
-        final points = ((data['duroodPoints'] ?? data['total_durood_points'] ?? data['points']) as num?)?.toInt() ?? 0;
-        final lastStreakDate = (data['lastStreakDate'] ?? data['lastActiveDate'] ?? data['last_active_durood_date'])?.toString() ?? '';
-        final lastActive = (data['lastActiveDate'] ?? data['lastStreakDate'] ?? data['last_active_durood_date'])?.toString() ?? '';
+      for (int i = 0; i < usersSnap.docs.length; i += chunkSize) {
+        final batch = _firestore.batch();
+        final end = (i + chunkSize < usersSnap.docs.length) ? i + chunkSize : usersSnap.docs.length;
+        for (int j = i; j < end; j++) {
+          final doc = usersSnap.docs[j];
+          final data = doc.data();
+          final myTotal = ((data['myTotal'] ?? data['personal_total_durood'] ?? data['totalCount']) as num?)?.toInt() ?? 0;
+          final streak = ((data['streak'] ?? data['current_streak']) as num?)?.toInt() ?? 0;
+          final points = ((data['duroodPoints'] ?? data['total_durood_points'] ?? data['points']) as num?)?.toInt() ?? 0;
+          final lastStreakDate = (data['lastStreakDate'] ?? data['lastActiveDate'] ?? data['last_active_durood_date'])?.toString() ?? '';
+          final lastActive = (data['lastActiveDate'] ?? data['lastStreakDate'] ?? data['last_active_durood_date'])?.toString() ?? '';
 
-        batch.set(doc.reference, {
-          'myTotal': myTotal,
-          'streak': streak,
-          'duroodPoints': points,
-          'lastStreakDate': lastStreakDate,
-          'lastActiveDate': lastActive,
-          // Legacy fields preserved for backward compatibility
-          'personal_total_durood': myTotal,
-          'current_streak': streak,
-          'total_durood_points': points,
-        }, SetOptions(merge: true));
-        userUpdates++;
-      }
-      if (userUpdates > 0) {
+          batch.set(doc.reference, {
+            'myTotal': myTotal,
+            'streak': streak,
+            'duroodPoints': points,
+            'lastStreakDate': lastStreakDate,
+            'lastActiveDate': lastActive,
+            // Legacy fields preserved for backward compatibility
+            'personal_total_durood': myTotal,
+            'current_streak': streak,
+            'total_durood_points': points,
+          }, SetOptions(merge: true));
+          userUpdates++;
+        }
         await batch.commit();
       }
       results['standardized_users'] = userUpdates;

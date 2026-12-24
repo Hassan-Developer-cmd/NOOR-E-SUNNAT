@@ -125,7 +125,7 @@ exports.updateUserPasswordWithOtp = functions.https.onRequest(async (req, res) =
 /**
  * Firestore Background Trigger: onNotificationCreated
  * Automatically fires whenever an Admin or system creates a document in `notifications/{notificationId}`.
- * Dispatches high-priority Google FCM push messages to `all_users` topic or targeted device tokens.
+ * Guarantees idempotent, single-delivery FCM dispatch and ignores empty or client-dispatched records.
  */
 exports.onNotificationCreated = functions.firestore
   .document("notifications/{notificationId}")
@@ -133,17 +133,61 @@ exports.onNotificationCreated = functions.firestore
     const data = snap.data();
     if (!data) return null;
 
-    const title = data.title || data.title_en || data.titleEnglish || "NOOR E SUNNAT Notification";
-    const body = data.body || data.body_en || data.bodyEnglish || data.message || "";
-    const target = data.target || data.targetTopic || "all_users";
-    const notificationType = data.type || "broadcast";
+    // Skip if already dispatched by the client app, marked in-app-only, or already processed
+    if (
+      data.fcm_dispatched === true ||
+      data.skip_fcm === true ||
+      data.dispatch_source === "client_fcm_v1" ||
+      data.dispatch_source === "in_app_only" ||
+      data.status === "delivered" ||
+      data.status === "client_dispatched" ||
+      data.status === "sending" ||
+      data.type === "question_received"
+    ) {
+      return null;
+    }
+
+    const title = String(data.title || data.title_en || data.titleEnglish || data.title_ur || "").trim();
+    const body = String(data.body || data.body_en || data.bodyEnglish || data.body_ur || data.message || "").trim();
+
+    // Never dispatch empty or placeholder notifications
+    if (!title || !body) {
+      console.warn(`Skipping empty notification doc ${context.params.notificationId}`);
+      return null;
+    }
+
+    const target = String(data.target || data.targetTopic || "all_users").trim();
+    const notificationType = String(data.type || "broadcast").trim();
     const directToken = data.fcm_token || data.token || data.fcmToken || null;
+    const docId = String(context.params.notificationId || "").trim();
+
+    // Atomically claim dispatch inside a Firestore transaction to prevent duplicate trigger executions
+    const claimed = await admin.firestore().runTransaction(async (tx) => {
+      const fresh = await tx.get(snap.ref);
+      const freshData = fresh.data() || {};
+      if (
+        freshData.fcm_dispatched === true ||
+        freshData.status === "delivered" ||
+        freshData.status === "sending"
+      ) {
+        return false;
+      }
+      tx.update(snap.ref, {
+        status: "sending",
+        fcm_dispatched: true,
+        dispatch_source: "cloud_function",
+      });
+      return true;
+    });
+    if (!claimed) return null;
 
     const isBroadcast =
       target === "all" ||
       target === "all_users" ||
       target === "broadcast" ||
       target === "active_today";
+
+    const collapseId = docId.slice(0, 64);
 
     const payload = {
       notification: {
@@ -152,7 +196,7 @@ exports.onNotificationCreated = functions.firestore
       },
       data: {
         click_action: "FLUTTER_NOTIFICATION_CLICK",
-        id: context.params.notificationId || "",
+        id: docId,
         type: notificationType,
         title: title,
         body: body,
@@ -160,16 +204,19 @@ exports.onNotificationCreated = functions.firestore
           notificationType === "question_answered" ||
           notificationType === "question_received"
             ? "/qna"
-            : (notificationType === "event" || notificationType === "event_announcement"
+            : (notificationType === "event" ||
+                notificationType === "event_announcement" ||
+                notificationType === "event_update"
                 ? "/events"
                 : "/home"),
-        questionId: data.question_id || data.questionId || "",
-        eventId: data.event_id || data.eventId || "",
+        questionId: String(data.question_id || data.questionId || ""),
+        eventId: String(data.event_id || data.eventId || ""),
       },
       android: {
         priority: "high",
         notification: {
           channelId: "high_importance_channel",
+          tag: collapseId || undefined,
           sound: "default",
           priority: "max",
           clickAction: "FLUTTER_NOTIFICATION_CLICK",
@@ -178,6 +225,7 @@ exports.onNotificationCreated = functions.firestore
         },
       },
       apns: {
+        headers: collapseId ? { "apns-collapse-id": collapseId } : {},
         payload: {
           aps: {
             sound: "default",
@@ -214,8 +262,8 @@ exports.onNotificationCreated = functions.firestore
     }
   });
 
-// Alias for backwards compatibility
-exports.sendBroadcastNotification = exports.onNotificationCreated;
+// Single Firestore onCreate trigger exported (duplicate sendBroadcastNotification alias removed
+// to avoid registering two competing triggers on notifications/{notificationId}).
 
 /**
  * Firestore Trigger: onQuestionAnswered
@@ -231,8 +279,8 @@ exports.onQuestionAnswered = functions.firestore
     const wasAnswered = beforeData.status && beforeData.status.toLowerCase() === "answered";
     const isNowAnswered = afterData.status && afterData.status.toLowerCase() === "answered";
 
-    // Only trigger when transitioned to Answered
-    if (wasAnswered || !isNowAnswered) {
+    // Only trigger when transitioned to Answered and not already dispatched by client
+    if (wasAnswered || !isNowAnswered || afterData.answer_notification_sent === true) {
       return null;
     }
 
@@ -244,6 +292,20 @@ exports.onQuestionAnswered = functions.firestore
       return null;
     }
 
+    // Claim idempotently inside a transaction so concurrent triggers or client sends cannot duplicate
+    const claimed = await admin.firestore().runTransaction(async (tx) => {
+      const fresh = await tx.get(change.after.ref);
+      const freshData = fresh.data() || {};
+      if (freshData.answer_notification_sent === true) {
+        return false;
+      }
+      tx.update(change.after.ref, { answer_notification_sent: true });
+      return true;
+    });
+    if (!claimed) return null;
+
+    const collapseId = `q_${context.params.questionId}`.slice(0, 64);
+
     const payload = {
       notification: {
         title: "آپ کے سوال کا جواب دے دیا گیا ہے / Question Answered",
@@ -251,6 +313,7 @@ exports.onQuestionAnswered = functions.firestore
       },
       data: {
         click_action: "FLUTTER_NOTIFICATION_CLICK",
+        id: collapseId,
         route: "/qna",
         questionId: context.params.questionId,
         type: "question_answered",
@@ -259,6 +322,7 @@ exports.onQuestionAnswered = functions.firestore
         priority: "high",
         notification: {
           channelId: "high_importance_channel",
+          tag: collapseId,
           sound: "default",
           priority: "max",
           defaultSound: true,
@@ -266,6 +330,7 @@ exports.onQuestionAnswered = functions.firestore
         },
       },
       apns: {
+        headers: { "apns-collapse-id": collapseId },
         payload: {
           aps: {
             sound: "default",
@@ -309,10 +374,18 @@ exports.sendFCMBroadcastHttp = functions.https.onRequest(async (req, res) => {
     const body = (req.body && req.body.data) ? req.body.data : (req.body || {});
     const { title, body: messageBody, target, fcmToken, type, questionId, eventId, route, id } = body;
 
-    const resolvedTitle = title || "NOOR E SUNNAT Notification";
-    const resolvedBody = messageBody || "";
-    const resolvedTarget = target || "all_users";
-    const resolvedRoute = route || (type === "question_answered" ? "/qna" : (type === "event" ? "/events" : "/home"));
+    const resolvedTitle = String(title || "").trim();
+    const resolvedBody = String(messageBody || "").trim();
+    if (!resolvedTitle || !resolvedBody) {
+      return res.status(400).json({
+        success: false,
+        error: "Both notification title and body are required.",
+      });
+    }
+
+    const resolvedTarget = String(target || "all_users").trim();
+    const resolvedRoute = route || (type === "question_answered" ? "/qna" : (type === "event" || type === "event_announcement" || type === "event_update" ? "/events" : "/home"));
+    const collapseId = String(id || (questionId ? `q_${questionId}` : "")).trim().slice(0, 64);
 
     const payload = {
       notification: {
@@ -325,14 +398,15 @@ exports.sendFCMBroadcastHttp = functions.https.onRequest(async (req, res) => {
         title: resolvedTitle,
         body: resolvedBody,
         route: resolvedRoute,
-        id: id || "",
-        questionId: questionId || "",
-        eventId: eventId || "",
+        id: collapseId,
+        questionId: String(questionId || ""),
+        eventId: String(eventId || ""),
       },
       android: {
         priority: "high",
         notification: {
           channelId: "high_importance_channel",
+          tag: collapseId || undefined,
           sound: "default",
           priority: "max",
           clickAction: "FLUTTER_NOTIFICATION_CLICK",
@@ -341,6 +415,7 @@ exports.sendFCMBroadcastHttp = functions.https.onRequest(async (req, res) => {
         },
       },
       apns: {
+        headers: collapseId ? { "apns-collapse-id": collapseId } : {},
         payload: {
           aps: {
             sound: "default",

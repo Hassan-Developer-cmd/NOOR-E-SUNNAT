@@ -55,14 +55,14 @@ class CampaignPopupDialog extends StatelessWidget {
   void _handleActionClick(BuildContext context) {
     if (isPreview) return;
 
-    // First dismiss dialog
+    // Capture navigator before popping the dialog route so navigation uses a live NavigatorState.
+    final nav = Navigator.of(context, rootNavigator: false);
     Navigator.of(context, rootNavigator: true).pop();
 
     final target = config.targetRoute.toLowerCase().trim();
 
     if (target.contains('event')) {
-      Navigator.push(
-        context,
+      nav.push(
         MaterialPageRoute(builder: (_) => const UpcomingEventsScreen()),
       );
     } else if (target.contains('counter') ||
@@ -70,30 +70,25 @@ class CampaignPopupDialog extends StatelessWidget {
         target.isEmpty ||
         target == '/home' ||
         target == 'home') {
-      Navigator.push(
-        context,
+      nav.push(
         MaterialPageRoute(
           builder: (_) => CounterScreen(counterService: CounterService()),
         ),
       );
     } else if (target.contains('aqaid')) {
-      Navigator.push(
-        context,
+      nav.push(
         MaterialPageRoute(builder: (_) => const AqaidGridScreen()),
       );
     } else if (target.contains('masail')) {
-      Navigator.push(
-        context,
+      nav.push(
         MaterialPageRoute(builder: (_) => const MasailGridScreen()),
       );
     } else if (target.contains('qa') || target.contains('question')) {
-      Navigator.push(
-        context,
+      nav.push(
         MaterialPageRoute(builder: (_) => const QAScreen()),
       );
     } else if (target.contains('profile')) {
-      Navigator.push(
-        context,
+      nav.push(
         MaterialPageRoute(
           builder: (_) => ProfileScreen(counterService: CounterService()),
         ),
@@ -101,10 +96,9 @@ class CampaignPopupDialog extends StatelessWidget {
     } else {
       // Attempt generic named route navigation if defined, fallback to Counter
       try {
-        Navigator.of(context).pushNamed(config.targetRoute);
+        nav.pushNamed(config.targetRoute);
       } catch (_) {
-        Navigator.push(
-          context,
+        nav.push(
           MaterialPageRoute(
             builder: (_) => CounterScreen(counterService: CounterService()),
           ),
@@ -437,7 +431,9 @@ class CampaignPopupDialog extends StatelessWidget {
         imageBase64 != null &&
         imageBase64.trim().isNotEmpty) {
       try {
-        final bytes = base64Decode(imageBase64.trim());
+        final raw = imageBase64.trim();
+        final clean = raw.contains(',') ? raw.split(',').last : raw;
+        final bytes = base64Decode(clean);
         imageContent = Image.memory(
           bytes,
           width: double.infinity,

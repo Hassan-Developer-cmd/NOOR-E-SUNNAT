@@ -26,7 +26,7 @@ void main() {
       fakeCounterService = FakeCounterService();
     });
 
-    testWidgets('Renders all 4 metrics with bold weights, prominent sizes, and high contrast', (WidgetTester tester) async {
+    testWidgets('Renders 2 authenticated metrics with white bold typography and comma formatting', (WidgetTester tester) async {
       tester.view.physicalSize = const Size(390 * 2.0, 844 * 2.0);
       tester.view.devicePixelRatio = 2.0;
       addTearDown(() => tester.view.resetPhysicalSize());
@@ -61,7 +61,7 @@ void main() {
 
       expect(decoration.border, isNotNull);
       expect(decoration.border?.top.width, equals(1.2));
-      expect(decoration.border?.top.color, equals(const Color(0xFFB45309).withValues(alpha: 0.35)));
+      expect(decoration.border?.top.color, equals(Colors.white.withValues(alpha: 0.50)));
       expect(decoration.boxShadow, isNotNull);
       expect(decoration.boxShadow!.length, greaterThanOrEqualTo(2));
 
@@ -70,38 +70,35 @@ void main() {
       expect(titleTextFinder, findsOneWidget);
       final titleText = tester.widget<Text>(titleTextFinder);
       expect(titleText.style?.fontWeight, equals(FontWeight.w700));
-      expect(titleText.style?.color, equals(const Color(0xFF451A03)));
+      expect(titleText.style?.color, equals(Colors.white));
 
-      // Verify Category Labels bold weights and high contrast
-      final globalTotalLabelFinder = find.text('GLOBAL TOTAL');
-      expect(globalTotalLabelFinder, findsOneWidget);
-      final globalTotalLabel = tester.widget<Text>(globalTotalLabelFinder);
-      expect(globalTotalLabel.style?.fontWeight, equals(FontWeight.w700));
-      expect(globalTotalLabel.style?.color, equals(const Color(0xFF78350F)));
+      // Verify current 2-column layout (GLOBAL TOTAL + MY TODAY)
+      expect(find.text('GLOBAL TOTAL'), findsOneWidget);
+      expect(find.text('MY TODAY'), findsOneWidget);
+      expect(find.text('20,300'), findsOneWidget);
+      expect(find.text('14,100'), findsOneWidget);
+    });
 
-      final myTotalLabelFinder = find.text('MY TOTAL');
-      expect(myTotalLabelFinder, findsOneWidget);
-      final myTotalLabel = tester.widget<Text>(myTotalLabelFinder);
-      expect(myTotalLabel.style?.fontWeight, equals(FontWeight.w700));
-      expect(myTotalLabel.style?.color, equals(const Color(0xFF78350F)));
+    testWidgets('Respects explicit midnight zero reset instead of masking with stale snapshot', (WidgetTester tester) async {
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: DuroodSummaryCard(
+              counterService: fakeCounterService,
+              onSendSalawat: () {},
+              globalTotal: 20300,
+              todayTotal: 0,
+              myToday: 0,
+              isLoggedIn: true,
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
 
-      // Verify Numeric Values prominence (20.0 sp, FontWeight.w800, high contrast espresso color)
-      final number20kFinder = find.text('20.3K');
-      expect(number20kFinder, findsOneWidget);
-      final number20k = tester.widget<Text>(number20kFinder);
-      expect(number20k.style?.fontWeight, equals(FontWeight.w800));
-      expect(number20k.style?.fontSize, equals(20.0));
-      expect(number20k.style?.color, equals(const Color(0xFF451A03)));
-
-      final number16kFinder = find.text('16.6K');
-      expect(number16kFinder, findsOneWidget);
-      final number16k = tester.widget<Text>(number16kFinder);
-      expect(number16k.style?.fontWeight, equals(FontWeight.w800));
-      expect(number16k.style?.fontSize, equals(20.0));
-      expect(number16k.style?.color, equals(const Color(0xFF451A03)));
-
-      // Verify 4 numbers are displayed cleanly side-by-side
-      expect(find.text('14.1K'), findsNWidgets(2));
+      expect(tester.takeException(), isNull);
+      expect(find.text('0'), findsOneWidget);
+      expect(find.text('14,100'), findsNothing);
     });
 
     testWidgets('Renders cleanly on narrow 320dp viewport without layout overflow', (WidgetTester tester) async {

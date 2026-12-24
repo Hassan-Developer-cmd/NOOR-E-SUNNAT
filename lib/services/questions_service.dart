@@ -42,7 +42,7 @@ class QuestionsService {
       'created_at': FieldValue.serverTimestamp(),
     });
 
-    // Automated In-App Confirmation Notification to the user
+    // Automated In-App Confirmation Notification to the user (never pushed via FCM)
     try {
       await _firestore.collection('notifications').add({
         'title': 'Question Received / سوال موصول ہوا',
@@ -52,6 +52,8 @@ class QuestionsService {
         'target': userId,
         'type': 'question_received',
         'question_id': docRef.id,
+        'skip_fcm': true,
+        'dispatch_source': 'in_app_only',
         'sent_at': FieldValue.serverTimestamp(),
       });
     } catch (e) {
@@ -94,6 +96,7 @@ class QuestionsService {
       return _firestore
           .collection('user_questions')
           .where('status', isEqualTo: 'Answered')
+          .where('is_public', isEqualTo: true)
           .snapshots()
           .map((snap) {
         final list = snap.docs

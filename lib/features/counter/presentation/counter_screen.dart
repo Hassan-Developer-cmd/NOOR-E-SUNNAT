@@ -165,7 +165,7 @@ class _CounterScreenState extends State<CounterScreen> {
           ),
         ],
       ),
-    );
+    ).whenComplete(() => controller.dispose());
   }
 
   void _showSetGoalDialog(BuildContext context) {
@@ -225,7 +225,7 @@ class _CounterScreenState extends State<CounterScreen> {
           ),
         ],
       ),
-    );
+    ).whenComplete(() => controller.dispose());
   }
 
   @override

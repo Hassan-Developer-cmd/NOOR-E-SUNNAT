@@ -657,21 +657,37 @@ class _DetailedEventCard extends StatelessWidget {
                   children: [
                     // 1. High-Resolution Base64 / URL / Themed Islamic Background
                     if (event.imageBase64 != null && event.imageBase64!.trim().isNotEmpty)
-                      Image.memory(
-                        base64Decode(event.imageBase64!.trim()),
-                        fit: BoxFit.cover,
-                        alignment: Alignment.center,
-                        filterQuality: FilterQuality.medium,
-                        errorBuilder: (context, error, stackTrace) => Container(
-                          decoration: BoxDecoration(
-                            gradient: LinearGradient(
-                              colors: event.gradientColors,
-                              begin: Alignment.topLeft,
-                              end: Alignment.bottomRight,
+                      () {
+                        try {
+                          final raw = event.imageBase64!.trim();
+                          final clean = raw.contains(',') ? raw.split(',').last : raw;
+                          return Image.memory(
+                            base64Decode(clean),
+                            fit: BoxFit.cover,
+                            alignment: Alignment.center,
+                            filterQuality: FilterQuality.medium,
+                            errorBuilder: (context, error, stackTrace) => Container(
+                              decoration: BoxDecoration(
+                                gradient: LinearGradient(
+                                  colors: event.gradientColors,
+                                  begin: Alignment.topLeft,
+                                  end: Alignment.bottomRight,
+                                ),
+                              ),
                             ),
-                          ),
-                        ),
-                      )
+                          );
+                        } catch (_) {
+                          return Container(
+                            decoration: BoxDecoration(
+                              gradient: LinearGradient(
+                                colors: event.gradientColors,
+                                begin: Alignment.topLeft,
+                                end: Alignment.bottomRight,
+                              ),
+                            ),
+                          );
+                        }
+                      }()
                     else
                       Image.network(
                         (event.imageUrl != null && event.imageUrl!.trim().isNotEmpty)

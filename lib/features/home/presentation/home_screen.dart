@@ -1,7 +1,6 @@
 import 'dart:math' as math;
 import 'package:flutter/material.dart';
 import 'package:firebase_auth/firebase_auth.dart';
-import 'package:cloud_firestore/cloud_firestore.dart';
 import '../../../core/constants/app_colors.dart';
 import '../../../core/constants/app_typography.dart';
 import '../../../core/models/app_user.dart';
@@ -21,7 +20,6 @@ import 'widgets/gamification_bar.dart';
 import 'widgets/hadith_wisdom_card.dart';
 import 'widgets/notifications_sheet.dart';
 import '../../../services/notification_service.dart';
-import '../../../core/utils/streak_helper.dart';
 
 class HomeScreen extends StatefulWidget {
   final CounterService counterService;
@@ -399,148 +397,75 @@ class _HomeScreenState extends State<HomeScreen> {
                 padding: EdgeInsets.fromLTRB(16, headerToStreakSpacing, 16, 0),
                 sliver: SliverList(
                   delegate: SliverChildListDelegate([
-                    // Real-time StreamBuilder listening strictly to Firestore global counter document ('global_counter/main')
-                    StreamBuilder<DocumentSnapshot<Map<String, dynamic>>>(
-                      stream: widget.counterService.globalCounterStream,
-                      builder: (context, globalSnap) {
-                        final data = globalSnap.data?.data();
-                        final docDate = StreakHelper.toCalendarDateString(data?['date'] ?? data?['last_reset_date'] ?? data?['lastUpdatedDate']);
-                        final todayDate = StreakHelper.toCalendarDateString(DateTime.now());
-                        final utcTodayDate = StreakHelper.toCalendarDateString(DateTime.now().toUtc());
+                    // Unified single source of truth for all four counters (identical to CounterScreen & ProfileScreen)
+                    // eliminating double-counting when Firestore latency compensation runs alongside pendingBuffer.
+                    StreamBuilder<CounterSnapshot>(
+                      stream: widget.counterService.snapshotStream,
+                      initialData: widget.counterService.snapshot,
+                      builder: (context, snapshot) {
+                        final snap = snapshot.data ?? widget.counterService.snapshot;
+                        final int effectiveGlobalTotal =
+                            (snap.globalTotal > 1000000000 || snap.globalTotal < 0)
+                                ? 0
+                                : snap.globalTotal;
+                        final int effectiveTodayTotal =
+                            (snap.globalToday > 1000000000 || snap.globalToday < 0)
+                                ? 0
+                                : snap.globalToday;
 
-                        return StreamBuilder<CounterSnapshot>(
-                          stream: widget.counterService.snapshotStream,
-                          initialData: widget.counterService.snapshot,
-                          builder: (context, snapshot) {
-                            final snap = snapshot.data ?? widget.counterService.snapshot;
+                        final currentUid = FirebaseAuth.instance.currentUser?.uid;
+                        if (currentUid == null) {
+                          // Unauthenticated / public view: hide personal metrics entirely
+                          return Column(
+                            children: [
+                              DuroodSummaryCard(
+                                counterService: widget.counterService,
+                                snapshot: snap,
+                                globalTotal: effectiveGlobalTotal,
+                                todayTotal: effectiveTodayTotal,
+                                myToday: null,
+                                myTotal: null,
+                                isLoggedIn: false,
+                                onSendSalawat: widget.onNavigateToCounter,
+                              ),
+                            ],
+                          );
+                        }
 
-                            // Global Total: prioritize Firestore cloud document, with local optimistic buffer & corruption guard
-                            int effectiveGlobalTotal;
-                            if (data != null) {
-                              final int rawFirestoreTotal = ((data['globalTotal'] ?? data['total_count']) as num?)?.toInt() ?? 0;
-                              final int firestoreTotal = (rawFirestoreTotal > 1000000000 || rawFirestoreTotal < 0) ? 0 : rawFirestoreTotal;
-                              final int sanitizedSnapTotal = (snap.globalTotal > 1000000000 || snap.globalTotal < 0) ? 0 : snap.globalTotal;
+                        final int effectiveMyTotal =
+                            (snap.personalTotal > 1000000000 || snap.personalTotal < 0)
+                                ? 0
+                                : snap.personalTotal;
+                        final int effectiveMyToday =
+                            (snap.personalToday > 1000000000 || snap.personalToday < 0)
+                                ? 0
+                                : snap.personalToday;
+                        final int effectivePoints =
+                            (snap.duroodPoints > 1000000000 || snap.duroodPoints < 0)
+                                ? 0
+                                : snap.duroodPoints;
+                        final int effectiveStreak = snap.currentStreak > 0
+                            ? snap.currentStreak
+                            : (effectiveMyToday > 0 ? 1 : 0);
 
-                              if (sanitizedSnapTotal == 0 || (sanitizedSnapTotal - firestoreTotal).abs() > 10000) {
-                                effectiveGlobalTotal = firestoreTotal;
-                              } else {
-                                effectiveGlobalTotal = widget.counterService.isBurstActive
-                                    ? (sanitizedSnapTotal >= firestoreTotal ? sanitizedSnapTotal : firestoreTotal)
-                                    : (firestoreTotal > 0 ? firestoreTotal : sanitizedSnapTotal);
-                              }
-                            } else {
-                              effectiveGlobalTotal = (snap.globalTotal > 1000000000 || snap.globalTotal < 0) ? 0 : snap.globalTotal;
-                            }
-
-                            // Global Today: prioritize Firestore todayTotal, with local optimistic buffer & midnight rollover check
-                            int effectiveTodayTotal;
-                            if (data != null) {
-                              if (docDate.isNotEmpty && docDate != todayDate && docDate != utcTodayDate) {
-                                // Midnight rollover: if doc date is from a previous day, today's count resets to 0 in UI
-                                effectiveTodayTotal = 0;
-                              } else {
-                                final int rawFirestoreToday = ((data['todayTotal'] ?? data['today_count'] ?? data['globalToday'] ?? 0) as num).toInt();
-                                final int firestoreToday = (rawFirestoreToday > 1000000000 || rawFirestoreToday < 0) ? 0 : rawFirestoreToday;
-                                final int sanitizedSnapToday = (snap.globalToday > 1000000000 || snap.globalToday < 0) ? 0 : snap.globalToday;
-
-                                if (sanitizedSnapToday == 0 || (sanitizedSnapToday - firestoreToday).abs() > 10000) {
-                                  effectiveTodayTotal = firestoreToday;
-                                } else {
-                                  effectiveTodayTotal = widget.counterService.isBurstActive
-                                      ? (sanitizedSnapToday >= firestoreToday ? sanitizedSnapToday : firestoreToday)
-                                      : firestoreToday;
-                                }
-                              }
-                            } else {
-                              effectiveTodayTotal = (snap.globalToday > 1000000000 || snap.globalToday < 0) ? 0 : snap.globalToday;
-                            }
-
-                            final currentUid = FirebaseAuth.instance.currentUser?.uid;
-                            if (currentUid == null) {
-                              // Unauthenticated / public view: hide personal metrics entirely
-                              return Column(
-                                children: [
-                                  DuroodSummaryCard(
-                                    counterService: widget.counterService,
-                                    snapshot: snap,
-                                    globalTotal: effectiveGlobalTotal,
-                                    todayTotal: effectiveTodayTotal,
-                                    myToday: null,
-                                    myTotal: null,
-                                    isLoggedIn: false,
-                                    onSendSalawat: widget.onNavigateToCounter,
-                                  ),
-                                ],
-                              );
-                            }
-
-                            // Authenticated user session: strictly isolate "My Total" (users/{currentUid})
-                            // and "My Today" (users/{currentUid}/daily_stats/{todayDateString})
-                            return StreamBuilder<DocumentSnapshot<Map<String, dynamic>>?>(
-                              stream: widget.counterService.userCounterStream,
-                              builder: (context, userSnap) {
-                                final userData = userSnap.data?.data();
-                                final int? cloudMyTotal = (userData?['myTotal'] as num?)?.toInt();
-                                final int effectiveMyTotal = (cloudMyTotal != null)
-                                    ? math.max(snap.personalTotal, cloudMyTotal + widget.counterService.pendingBuffer)
-                                    : snap.personalTotal;
-
-                                // Durood Points: strictly bind to authenticated user's Firestore document
-                                final int? cloudPoints = ((userData?['duroodPoints'] ??
-                                    userData?['points'] ??
-                                    userData?['total_durood_points']) as num?)?.toInt();
-                                final int effectivePoints = (cloudPoints != null)
-                                    ? math.max(snap.duroodPoints, cloudPoints + widget.counterService.pendingBuffer)
-                                    : snap.duroodPoints;
-
-                                // Streak: calculate Snapchat-style consecutive calendar streak
-                                final int? cloudStreak = ((userData?['streak'] ?? userData?['current_streak']) as num?)?.toInt();
-                                final String? lastStreakDate = (userData?['lastStreakDate'] ?? userData?['lastActiveDate']) as String?;
-                                final int calculatedStreak = cloudStreak != null
-                                    ? StreakHelper.calculateEffectiveStreak(
-                                        storedStreak: cloudStreak,
-                                        lastActiveDate: lastStreakDate,
-                                      )
-                                    : snap.currentStreak;
-
-                                // Stream user daily stats subcollection for myToday
-                                return StreamBuilder<DocumentSnapshot<Map<String, dynamic>>?>(
-                                  stream: widget.counterService.userDailyStatsStream,
-                                  builder: (context, dailySnap) {
-                                    final dailyData = dailySnap.data?.data();
-                                    final int? cloudMyToday = ((dailyData?['myToday'] ?? dailyData?['todayCount']) as num?)?.toInt();
-                                    final int effectiveMyToday = (cloudMyToday != null)
-                                        ? math.max(snap.personalToday, cloudMyToday + widget.counterService.pendingBuffer)
-                                        : snap.personalToday;
-
-                                    final int effectiveStreak = calculatedStreak > 0
-                                        ? calculatedStreak
-                                        : (effectiveMyToday > 0 ? ((cloudStreak != null && cloudStreak > 0) ? cloudStreak : 1) : 0);
-
-                                    return Column(
-                                      children: [
-                                        GamificationBar(
-                                          streakDays: effectiveStreak,
-                                          duroodPoints: effectivePoints,
-                                        ),
-                                        SizedBox(height: streakToDuroodSpacing),
-                                        DuroodSummaryCard(
-                                          counterService: widget.counterService,
-                                          snapshot: snap,
-                                          globalTotal: effectiveGlobalTotal,
-                                          todayTotal: effectiveTodayTotal,
-                                          myToday: effectiveMyToday,
-                                          myTotal: effectiveMyTotal,
-                                          isLoggedIn: true,
-                                          onSendSalawat: widget.onNavigateToCounter,
-                                        ),
-                                      ],
-                                    );
-                                  },
-                                );
-                              },
-                            );
-                          },
+                        return Column(
+                          children: [
+                            GamificationBar(
+                              streakDays: effectiveStreak,
+                              duroodPoints: effectivePoints,
+                            ),
+                            SizedBox(height: streakToDuroodSpacing),
+                            DuroodSummaryCard(
+                              counterService: widget.counterService,
+                              snapshot: snap,
+                              globalTotal: effectiveGlobalTotal,
+                              todayTotal: effectiveTodayTotal,
+                              myToday: effectiveMyToday,
+                              myTotal: effectiveMyTotal,
+                              isLoggedIn: true,
+                              onSendSalawat: widget.onNavigateToCounter,
+                            ),
+                          ],
                         );
                       },
                     ),

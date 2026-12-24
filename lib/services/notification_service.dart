@@ -97,14 +97,30 @@ class NotificationService {
       FlutterLocalNotificationsPlugin();
 
   static bool _isInitialized = false;
+  static Future<void>? _initializingFuture;
   static StreamSubscription<QuerySnapshot<Map<String, dynamic>>>?
       _liveNotificationsSub;
   static StreamSubscription<User?>? _authSubscription;
+  static StreamSubscription<RemoteMessage>? _fcmOnMessageSub;
+  static StreamSubscription<RemoteMessage>? _fcmOnMessageOpenedSub;
+  static String? _activeAuthUid;
+  static String? _subscribedUserTopic;
 
   static final Set<String> _seenNotificationIds = {};
   static final Set<String> _readNotificationIds = {};
   static final Set<String> _clearedNotificationIds = {};
+  static final Set<String> _deliveredHeadsUpIds = {};
   static final Map<String, int> _recentlyDispatchedHeadsUp = {};
+
+  static const int _maxPersistedDeliveredIds = 200;
+  static const int _contentDedupWindowMs = 120000; // 2 minutes
+  static const int _liveListenerFreshnessMinutes = 15;
+  static const String _subscribedUserTopicPrefKey = 'fcm_subscribed_user_topic';
+  static const Set<String> _placeholderTitles = {
+    'notification',
+    'noor e sunnat',
+    'noor e sunnat notification',
+  };
 
   /// Reactive notifiers for live UI updates
   static final ValueNotifier<int> unreadCountNotifier = ValueNotifier<int>(0);
@@ -134,6 +150,150 @@ class NotificationService {
   static String _lastReadPrefKey(String uid) => 'last_read_notification_timestamp_ms_$uid';
   static String _readIdsPrefKey(String uid) => 'read_notification_ids_set_$uid';
   static String _clearedIdsPrefKey(String uid) => 'cleared_notification_ids_set_$uid';
+  static String _deliveredIdsPrefKey(String uid) => 'delivered_heads_up_ids_set_$uid';
+
+  /// Validates that notification content is genuinely non-empty and not just a generic placeholder.
+  static bool isValidNotificationContent(String title, String body) {
+    final cleanTitle = title.trim();
+    final cleanBody = body.trim();
+    if (cleanTitle.isEmpty && cleanBody.isEmpty) return false;
+    if (cleanBody.isEmpty && _placeholderTitles.contains(cleanTitle.toLowerCase())) {
+      return false;
+    }
+    return true;
+  }
+
+  /// Computes one canonical deduplication key shared across FCM background,
+  /// foreground, tap-open, and Firestore notification listeners.
+  static String resolveDedupKey(
+    Map<String, dynamic> data, {
+    String? messageId,
+    String? title,
+    String? body,
+  }) {
+    final rawId = (data['id'] ?? '').toString().trim();
+    if (rawId.isNotEmpty) return rawId;
+    final rawQuestionId = (data['questionId'] ?? data['question_id'] ?? '').toString().trim();
+    if (rawQuestionId.isNotEmpty) return 'q_$rawQuestionId';
+    final rawEventId = (data['eventId'] ?? data['event_id'] ?? '').toString().trim();
+    if (rawEventId.isNotEmpty) return 'e_$rawEventId';
+    final rawMsgId = messageId?.trim() ?? '';
+    if (rawMsgId.isNotEmpty) return rawMsgId;
+    final cleanTitle = (title ?? data['title'] ?? '').toString().trim();
+    final cleanBody = (body ?? data['body'] ?? '').toString().trim();
+    return '$cleanTitle|$cleanBody';
+  }
+
+  /// Persists a delivered notification ID safely from any isolate (e.g. FCM background handler)
+  /// so reopening the app never re-pops a duplicate local banner via Firestore.
+  static Future<void> recordBackgroundDelivery({
+    required String dedupKey,
+    String? uid,
+  }) async {
+    final cleanKey = dedupKey.trim();
+    if (cleanKey.isEmpty || cleanKey == '|') return;
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      try {
+        await prefs.reload();
+      } catch (_) {}
+      final effectiveUid = (uid != null && uid.isNotEmpty)
+          ? uid
+          : (prefs.getString('auth_session_uid') ?? _currentUserId);
+      final key = _deliveredIdsPrefKey(effectiveUid);
+      final existing = List<String>.from(prefs.getStringList(key) ?? const []);
+      if (!existing.contains(cleanKey)) {
+        existing.add(cleanKey);
+        while (existing.length > _maxPersistedDeliveredIds) {
+          existing.removeAt(0);
+        }
+        await prefs.setStringList(key, existing);
+      }
+      if (effectiveUid == _currentUserId) {
+        _deliveredHeadsUpIds.add(cleanKey);
+        _seenNotificationIds.add(cleanKey);
+      }
+    } catch (_) {}
+  }
+
+  /// Immediately unsubscribes from the active user's private topic on logout/account deletion
+  /// so future personal notifications never reach the next user on this device.
+  static Future<void> handleUserSignedOut() async {
+    if (kIsWeb) return;
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      final topic = _subscribedUserTopic ?? prefs.getString(_subscribedUserTopicPrefKey);
+      if (topic != null && topic.isNotEmpty) {
+        try {
+          await FirebaseMessaging.instance.unsubscribeFromTopic(topic);
+        } catch (_) {}
+        await prefs.remove(_subscribedUserTopicPrefKey);
+      }
+      _subscribedUserTopic = null;
+    } catch (_) {}
+  }
+
+  /// Records a delivered notification ID in memory and persists a bounded set per user.
+  static void _markHeadsUpDelivered(String? docId, String title, String body) {
+    final now = DateTime.now().millisecondsSinceEpoch;
+    final cleanDoc = docId?.trim() ?? '';
+    final contentKey = '${title.trim()}|${body.trim()}';
+
+    if (cleanDoc.isNotEmpty) {
+      _recentlyDispatchedHeadsUp[cleanDoc] = now;
+      _seenNotificationIds.add(cleanDoc);
+      final added = _deliveredHeadsUpIds.add(cleanDoc);
+      if (added) {
+        while (_deliveredHeadsUpIds.length > _maxPersistedDeliveredIds) {
+          _deliveredHeadsUpIds.remove(_deliveredHeadsUpIds.first);
+        }
+        unawaited(_persistDeliveredIds());
+      }
+    }
+    if (contentKey != '|') {
+      _recentlyDispatchedHeadsUp[contentKey] = now;
+    }
+  }
+
+  static Future<void> _persistDeliveredIds() async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.setStringList(
+        _deliveredIdsPrefKey(_currentUserId),
+        _deliveredHeadsUpIds.toList(),
+      );
+    } catch (_) {}
+  }
+
+  static Future<void> _syncUserTopicSubscription(User? user) async {
+    if (kIsWeb) return;
+    final messaging = FirebaseMessaging.instance;
+    final String? desiredTopic =
+        (user != null && user.uid.isNotEmpty && user.uid != 'guest')
+            ? 'user_${user.uid}'
+            : null;
+
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      final previousTopic = _subscribedUserTopic ?? prefs.getString(_subscribedUserTopicPrefKey);
+
+      if (previousTopic != null && previousTopic.isNotEmpty && previousTopic != desiredTopic) {
+        try {
+          await messaging.unsubscribeFromTopic(previousTopic);
+        } catch (_) {}
+        _subscribedUserTopic = null;
+        await prefs.remove(_subscribedUserTopicPrefKey);
+      }
+
+      if (desiredTopic != null && desiredTopic != _subscribedUserTopic) {
+        await messaging.subscribeToTopic(desiredTopic);
+        _subscribedUserTopic = desiredTopic;
+        await prefs.setString(_subscribedUserTopicPrefKey, desiredTopic);
+      }
+    } catch (e) {
+      if (kDebugMode) print('FCM user topic sync error: $e');
+    }
+  }
 
   /// Determines whether a notification data map is addressed to the specified or active user.
   static bool isRelevantToUser(
@@ -187,11 +347,23 @@ class NotificationService {
     return false;
   }
 
-  /// Initializes local notifications, FCM background messaging, and reads cached state.
+  /// Initializes local notifications, FCM listeners, and reads cached state (idempotent & race-safe).
   static Future<void> initialize() async {
     if (_isInitialized) return;
-
+    if (_initializingFuture != null) {
+      return _initializingFuture!;
+    }
+    _initializingFuture = _performInitialize();
     try {
+      await _initializingFuture!;
+    } finally {
+      _initializingFuture = null;
+    }
+  }
+
+  static Future<void> _performInitialize() async {
+    try {
+      _activeAuthUid = _currentUserId;
       await _loadUserState();
 
       if (!kIsWeb) {
@@ -247,76 +419,113 @@ class NotificationService {
           print('FCM Authorization Status: ${settings.authorizationStatus}');
         }
 
-        // 4. Auto Subscribe to Global Broadcast Topic & User Topic
+        // 4. Auto Subscribe to Global Broadcast Topic & Active User Topic
         try {
           await messaging.subscribeToTopic('all_users');
           if (kDebugMode) print('Subscribed to all_users FCM topic');
-          final currentUser = FirebaseAuth.instance.currentUser;
-          if (currentUser != null && currentUser.uid != 'guest') {
-            await messaging.subscribeToTopic('user_${currentUser.uid}');
-          }
+          await _syncUserTopicSubscription(FirebaseAuth.instance.currentUser);
         } catch (e) {
           if (kDebugMode) print('FCM topic subscription error: $e');
         }
 
-        // 5. Set Foreground Notification Presentation Options
+        // 5. Set Foreground Notification Presentation Options (used natively on iOS/macOS)
         await messaging.setForegroundNotificationPresentationOptions(
           alert: true,
           badge: true,
           sound: true,
         );
 
-        // 6. Foreground FCM Message Listener with Deduplication
-        FirebaseMessaging.onMessage.listen((RemoteMessage message) {
+        // 6. Foreground FCM Message Listener with Strict Deduplication & Empty Guard
+        await _fcmOnMessageSub?.cancel();
+        _fcmOnMessageSub = FirebaseMessaging.onMessage.listen((RemoteMessage message) {
           final notification = message.notification;
           final title = (notification?.title ??
                   message.data['title'] ??
-                  message.data['title_ur'] ??
                   message.data['title_en'] ??
-                  'NOOR E SUNNAT Notification')
+                  message.data['title_ur'] ??
+                  '')
               .toString()
               .trim();
           final body = (notification?.body ??
                   message.data['body'] ??
-                  message.data['body_ur'] ??
                   message.data['body_en'] ??
+                  message.data['body_ur'] ??
                   message.data['message'] ??
                   '')
               .toString()
               .trim();
 
-          final docId = (message.data['id'] ??
-                  message.data['eventId'] ??
-                  message.data['questionId'] ??
-                  '')
-              .toString()
-              .trim();
+          if (!isValidNotificationContent(title, body)) {
+            if (kDebugMode) {
+              print('NotificationService: Ignored empty/invalid foreground FCM message.');
+            }
+            return;
+          }
 
-          if (title.isNotEmpty || body.isNotEmpty) {
-            showHeadsUpNotification(
-              id: docId.isNotEmpty
-                  ? (docId.hashCode & 0x7FFFFFFF)
-                  : (message.messageId.hashCode & 0x7FFFFFFF),
-              title: title,
-              body: body,
-              payload: docId.isNotEmpty ? docId : null,
+          final dedupId = resolveDedupKey(
+            message.data,
+            messageId: message.messageId,
+            title: title,
+            body: body,
+          );
+
+          // On iOS/macOS, native foreground presentation already displays messages that include
+          // a notification block. Record as delivered so Firestore listener never duplicates it.
+          final isApplePlatform = defaultTargetPlatform == TargetPlatform.iOS ||
+              defaultTargetPlatform == TargetPlatform.macOS;
+          if (isApplePlatform && notification != null) {
+            _markHeadsUpDelivered(dedupId, title, body);
+            return;
+          }
+
+          showHeadsUpNotification(
+            id: dedupId.isNotEmpty ? (dedupId.hashCode & 0x7FFFFFFF) : null,
+            title: title,
+            body: body,
+            payload: dedupId.isNotEmpty ? dedupId : null,
+          );
+        });
+
+        // 7. Record notifications already shown by OS when app opens from background/terminated
+        await _fcmOnMessageOpenedSub?.cancel();
+        _fcmOnMessageOpenedSub = FirebaseMessaging.onMessageOpenedApp.listen((RemoteMessage message) {
+          final dedupId = resolveDedupKey(message.data, messageId: message.messageId);
+          _markHeadsUpDelivered(
+            dedupId,
+            message.notification?.title ?? '',
+            message.notification?.body ?? '',
+          );
+        });
+
+        try {
+          final initialMessage = await messaging.getInitialMessage();
+          if (initialMessage != null) {
+            final dedupId = resolveDedupKey(
+              initialMessage.data,
+              messageId: initialMessage.messageId,
+            );
+            _markHeadsUpDelivered(
+              dedupId,
+              initialMessage.notification?.title ?? '',
+              initialMessage.notification?.body ?? '',
             );
           }
-        });
+        } catch (_) {}
       }
 
-      // Listen to Auth State changes to separate notifications per user account
+      // Listen to Auth State changes only when the signed-in UID actually changes.
+      // Ignoring same-UID token refreshes prevents wiping dedup state mid-session.
       _authSubscription?.cancel();
       _authSubscription = FirebaseAuth.instance.authStateChanges().listen((user) async {
+        final newUid = user?.uid ?? 'guest';
+        await _syncUserTopicSubscription(user);
+        if (newUid == _activeAuthUid) return;
+
+        _activeAuthUid = newUid;
         await _loadUserState();
         _seenNotificationIds.clear();
         _recentlyDispatchedHeadsUp.clear();
         startListeningToLiveNotifications();
-        if (!kIsWeb && user != null && user.uid != 'guest') {
-          try {
-            await FirebaseMessaging.instance.subscribeToTopic('user_${user.uid}');
-          } catch (_) {}
-        }
       });
 
       _isInitialized = true;
@@ -331,6 +540,9 @@ class NotificationService {
     try {
       final uid = _currentUserId;
       final prefs = await SharedPreferences.getInstance();
+      try {
+        await prefs.reload();
+      } catch (_) {}
 
       _lastReadMs = prefs.getInt(_lastReadPrefKey(uid)) ?? 0;
       lastReadTimestampNotifier.value = _lastReadMs;
@@ -344,6 +556,10 @@ class NotificationService {
       _clearedNotificationIds.clear();
       _clearedNotificationIds.addAll(savedClearedIds);
       clearedNotificationIdsNotifier.value = Set.from(_clearedNotificationIds);
+
+      final savedDeliveredIds = prefs.getStringList(_deliveredIdsPrefKey(uid)) ?? [];
+      _deliveredHeadsUpIds.clear();
+      _deliveredHeadsUpIds.addAll(savedDeliveredIds);
 
       _recalculateUnread();
     } catch (e) {
@@ -370,9 +586,10 @@ class NotificationService {
         }
       }
 
-      // Check remote read_by_users
+      // Check remote read_by_users (case-insensitive)
       final readByList = data['read_by_users'];
-      if (readByList is List && readByList.contains(uid)) {
+      if (readByList is List &&
+          readByList.map((e) => e.toString().toLowerCase()).contains(uid.toLowerCase())) {
         continue;
       }
 
@@ -394,8 +611,6 @@ class NotificationService {
 
       if (timeMs != null) {
         if (timeMs > _lastReadMs) count++;
-      } else {
-        if (_lastReadMs == 0) count++;
       }
     }
     unreadCountNotifier.value = count;
@@ -403,11 +618,11 @@ class NotificationService {
 
   /// Checks if a specific notification item is unread for the current user.
   static bool isItemUnread(InAppNotificationItem item) {
-    final uid = _currentUserId;
+    final uid = _currentUserId.toLowerCase();
     if (_readNotificationIds.contains(item.id)) return false;
     if (_clearedNotificationIds.contains(item.id)) return false;
-    if (item.readByUsers.contains(uid)) return false;
-    if (item.deletedByUsers.contains(uid)) return false;
+    if (item.readByUsers.map((e) => e.toLowerCase()).contains(uid)) return false;
+    if (item.deletedByUsers.map((e) => e.toLowerCase()).contains(uid)) return false;
     if (item.sentAt == null) return false;
     return item.sentAt!.millisecondsSinceEpoch > _lastReadMs;
   }
@@ -422,7 +637,7 @@ class NotificationService {
       _liveNotificationsSub = _firestore
           .collection('notifications')
           .snapshots()
-          .listen((snapshot) {
+          .listen((snapshot) async {
         final uid = _currentUserId;
         final email = _currentUserEmail;
 
@@ -444,13 +659,20 @@ class NotificationService {
         }
 
         for (var change in snapshot.docChanges) {
-          if (change.type == DocumentChangeType.added) {
+          if (change.type == DocumentChangeType.added ||
+              change.type == DocumentChangeType.modified) {
             final doc = change.doc;
             final docId = doc.id.trim();
 
             if (_seenNotificationIds.contains(docId) ||
+                _deliveredHeadsUpIds.contains(docId) ||
                 _recentlyDispatchedHeadsUp.containsKey(docId)) {
               _seenNotificationIds.add(docId);
+              continue;
+            }
+
+            // Skip local pending writes originating from this device
+            if (doc.metadata.hasPendingWrites) {
               continue;
             }
 
@@ -468,17 +690,80 @@ class NotificationService {
                 continue;
               }
 
-              final title = (data['title'] as String? ?? 'Notification').trim();
-              final body = (data['body'] as String? ?? '').trim();
-              final contentKey = '$title|$body';
+              // In-app-only confirmation records should not pop a heads-up banner
+              final type = (data['type'] as String? ?? '').trim().toLowerCase();
+              if (data['skip_fcm'] == true || type == 'question_received') {
+                _seenNotificationIds.add(docId);
+                continue;
+              }
 
-              if (_recentlyDispatchedHeadsUp.containsKey(contentKey)) {
+              // Do NOT pop a second local banner for notifications already being delivered via FCM!
+              // Wait for status to resolve to 'saved_only'/'failed' before using Firestore fallback.
+              final status = (data['status'] as String? ?? '').trim().toLowerCase();
+              final fcmDispatched = data['fcm_dispatched'] == true ||
+                  data['dispatch_source'] == 'client_fcm_v1' ||
+                  data['dispatch_source'] == 'cloud_function';
+              if (fcmDispatched) {
+                if (status == 'sending') {
+                  // Still waiting on FCM dispatch result; don't mark seen yet.
+                  continue;
+                }
+                if (status != 'saved_only' && status != 'failed') {
+                  // Delivered via FCM (or OS notification tray when app was closed).
+                  _seenNotificationIds.add(docId);
+                  continue;
+                }
+              } else if (change.type == DocumentChangeType.modified) {
+                // Non-FCM legacy docs shouldn't pop on unrelated field modifications (e.g. read_by_users).
+                continue;
+              }
+
+              // Avoid popping stale historical notifications after coming back online
+              final rawSent = data['sent_at'] ?? data['created_at'] ?? data['timestamp'];
+              DateTime? sentAt;
+              if (rawSent is Timestamp) {
+                sentAt = rawSent.toDate();
+              } else if (rawSent is String && rawSent.isNotEmpty) {
+                sentAt = DateTime.tryParse(rawSent);
+              } else if (rawSent is int && rawSent > 0) {
+                sentAt = DateTime.fromMillisecondsSinceEpoch(rawSent);
+              }
+              if (sentAt != null &&
+                  DateTime.now().difference(sentAt).inMinutes > _liveListenerFreshnessMinutes) {
+                _seenNotificationIds.add(docId);
+                continue;
+              }
+
+              final title = (data['title'] ??
+                      data['title_en'] ??
+                      data['title_ur'] ??
+                      '')
+                  .toString()
+                  .trim();
+              final body = (data['body'] ??
+                      data['body_en'] ??
+                      data['body_ur'] ??
+                      data['message'] ??
+                      '')
+                  .toString()
+                  .trim();
+
+              if (!isValidNotificationContent(title, body)) {
                 _seenNotificationIds.add(docId);
                 continue;
               }
 
               _seenNotificationIds.add(docId);
-              if (title.isNotEmpty || body.isNotEmpty) {
+
+              // Refresh persisted background delivery IDs before showing fallback banner
+              try {
+                final prefs = await SharedPreferences.getInstance();
+                await prefs.reload();
+                final bgDelivered = prefs.getStringList(_deliveredIdsPrefKey(uid)) ?? const [];
+                _deliveredHeadsUpIds.addAll(bgDelivered);
+              } catch (_) {}
+
+              if (!isDuplicateNotification(docId, title, body)) {
                 showHeadsUpNotification(
                   id: docId.hashCode & 0x7FFFFFFF,
                   title: title,
@@ -497,14 +782,15 @@ class NotificationService {
     }
   }
 
-  /// Checks whether a notification is duplicate based on payload docId or content.
+  /// Checks whether a notification is duplicate based on persistent delivered docId or recent content.
   static bool isDuplicateNotification(String? docId, String title, String body) {
     final now = DateTime.now().millisecondsSinceEpoch;
-    _recentlyDispatchedHeadsUp.removeWhere((_, time) => now - time > 120000);
+    _recentlyDispatchedHeadsUp.removeWhere((_, time) => now - time > _contentDedupWindowMs);
 
     final cleanDoc = docId?.trim();
     if (cleanDoc != null && cleanDoc.isNotEmpty) {
-      if (_recentlyDispatchedHeadsUp.containsKey(cleanDoc)) {
+      if (_deliveredHeadsUpIds.contains(cleanDoc) ||
+          _recentlyDispatchedHeadsUp.containsKey(cleanDoc)) {
         return true;
       }
     }
@@ -519,10 +805,11 @@ class NotificationService {
   static void clearDeduplicationCache() {
     _recentlyDispatchedHeadsUp.clear();
     _seenNotificationIds.clear();
+    _deliveredHeadsUpIds.clear();
   }
 
   /// Displays an immediate high-priority heads-up notification (like WhatsApp).
-  /// Strictly deduplicated: suppresses duplicate calls with same payload or title/body within 60 seconds.
+  /// Strictly deduplicated across FCM & Firestore sources and rejects empty/placeholder payloads.
   static Future<void> showHeadsUpNotification({
     int? id,
     required String title,
@@ -533,7 +820,12 @@ class NotificationService {
 
     final cleanTitle = title.trim();
     final cleanBody = body.trim();
-    if (cleanTitle.isEmpty && cleanBody.isEmpty) return;
+    if (!isValidNotificationContent(cleanTitle, cleanBody)) {
+      if (kDebugMode) {
+        print('NotificationService: Ignored empty/placeholder notification.');
+      }
+      return;
+    }
 
     final cleanPayload = payload?.trim();
     final contentKey = '$cleanTitle|$cleanBody';
@@ -547,13 +839,7 @@ class NotificationService {
       return;
     }
 
-    final now = DateTime.now().millisecondsSinceEpoch;
-    if (cleanPayload != null && cleanPayload.isNotEmpty) {
-      _recentlyDispatchedHeadsUp[cleanPayload] = now;
-    }
-    if (contentKey != '|') {
-      _recentlyDispatchedHeadsUp[contentKey] = now;
-    }
+    _markHeadsUpDelivered(cleanPayload, cleanTitle, cleanBody);
 
     final int canonicalId = (cleanPayload != null && cleanPayload.isNotEmpty)
         ? (cleanPayload.hashCode & 0x7FFFFFFF)
@@ -567,14 +853,15 @@ class NotificationService {
             'High priority broadcast notifications, event alerts & answers',
         importance: Importance.max,
         priority: Priority.high,
-        ticker: 'Islamic App',
+        ticker: 'NOOR E SUNNAT',
         icon: '@mipmap/ic_launcher',
+        tag: (cleanPayload != null && cleanPayload.isNotEmpty) ? cleanPayload : null,
         enableVibration: true,
         playSound: true,
         styleInformation: BigTextStyleInformation(
           cleanBody,
           contentTitle: cleanTitle,
-          summaryText: 'Islamic App',
+          summaryText: 'NOOR E SUNNAT',
         ),
       );
 
@@ -627,6 +914,8 @@ class NotificationService {
               return isRelevantToUser(data, targetUid: uid, targetEmail: email);
             })
             .map((doc) => InAppNotificationItem.fromMap(doc.id, doc.data()))
+            .where((item) => isValidNotificationContent(item.title, item.body) ||
+                isValidNotificationContent(item.titleUr, item.bodyUr))
             .toList();
 
         list.sort((a, b) {
@@ -646,21 +935,31 @@ class NotificationService {
   }
 
   /// Real-time count of unread notifications stream for the current user.
-  static Stream<int> get unreadCountStream async* {
-    if (!_isInitialized) {
-      await _loadUserState();
-    }
-    _recalculateUnread();
-    yield unreadCountNotifier.value;
-
-    final controller = StreamController<int>.broadcast();
+  static Stream<int> get unreadCountStream {
+    late final StreamController<int> controller;
     void listener() {
       if (!controller.isClosed) {
         controller.add(unreadCountNotifier.value);
       }
     }
-    unreadCountNotifier.addListener(listener);
-    yield* controller.stream;
+
+    controller = StreamController<int>.broadcast(
+      onListen: () async {
+        if (!_isInitialized) {
+          await _loadUserState();
+        }
+        _recalculateUnread();
+        if (!controller.isClosed) {
+          controller.add(unreadCountNotifier.value);
+        }
+        unreadCountNotifier.addListener(listener);
+      },
+      onCancel: () {
+        unreadCountNotifier.removeListener(listener);
+        controller.close();
+      },
+    );
+    return controller.stream;
   }
 
   /// Marks an individual notification as read for the active user.
@@ -673,6 +972,9 @@ class NotificationService {
 
       final prefs = await SharedPreferences.getInstance();
       await prefs.setStringList(_readIdsPrefKey(uid), _readNotificationIds.toList());
+
+      // Never mutate shared Firestore read arrays using the shared 'guest' sentinel.
+      if (uid.isEmpty || uid == 'guest') return;
 
       try {
         final docRef = _firestore.collection('notifications').doc(id);
@@ -729,11 +1031,8 @@ class NotificationService {
         }
       }
 
-      for (var id in _seenNotificationIds) {
-        _readNotificationIds.add(id);
-      }
-
-      _lastReadMs = maxTimestamp + 60000;
+      // Do NOT add a future offset (+60s) so newly arriving notifications stay unread.
+      _lastReadMs = maxTimestamp;
       lastReadTimestampNotifier.value = _lastReadMs;
       readNotificationIdsNotifier.value = Set.from(_readNotificationIds);
       unreadCountNotifier.value = 0; // Force immediate 0 count in badge
@@ -746,7 +1045,7 @@ class NotificationService {
     }
   }
 
-  /// Clears all notifications locally and remotely for the active user.
+  /// Clears all notifications relevant to the active user locally and remotely (chunked).
   static Future<void> clearAllNotificationsLocally({List<String>? currentIds}) async {
     try {
       final uid = _currentUserId;
@@ -764,9 +1063,6 @@ class NotificationService {
           targetIds.add(id);
         }
       }
-      for (var id in _seenNotificationIds) {
-        targetIds.add(id);
-      }
 
       _clearedNotificationIds.addAll(targetIds);
       _readNotificationIds.addAll(targetIds);
@@ -779,18 +1075,23 @@ class NotificationService {
       await prefs.setStringList(_clearedIdsPrefKey(uid), _clearedNotificationIds.toList());
       await prefs.setStringList(_readIdsPrefKey(uid), _readNotificationIds.toList());
 
-      // Remote Firestore sync for all cleared notifications
+      // Remote Firestore sync for all cleared notifications (chunked <= 400 per WriteBatch)
       if (uid.isNotEmpty && uid != 'guest' && targetIds.isNotEmpty) {
-        final batch = _firestore.batch();
-        for (final id in targetIds) {
-          final docRef = _firestore.collection('notifications').doc(id);
-          batch.set(docRef, {
-            'deleted_by_users': FieldValue.arrayUnion([uid]),
-          }, SetOptions(merge: true));
+        final idList = targetIds.toList();
+        const chunkSize = 400;
+        for (int i = 0; i < idList.length; i += chunkSize) {
+          final end = (i + chunkSize < idList.length) ? i + chunkSize : idList.length;
+          final batch = _firestore.batch();
+          for (int j = i; j < end; j++) {
+            final docRef = _firestore.collection('notifications').doc(idList[j]);
+            batch.set(docRef, {
+              'deleted_by_users': FieldValue.arrayUnion([uid]),
+            }, SetOptions(merge: true));
+          }
+          await batch.commit().catchError((e) {
+            if (kDebugMode) print('NotificationService batch clear remote error: $e');
+          });
         }
-        await batch.commit().catchError((e) {
-          if (kDebugMode) print('NotificationService batch clear remote error: $e');
-        });
       }
     } catch (e) {
       if (kDebugMode) print('NotificationService.clearAllNotificationsLocally error: $e');
@@ -814,7 +1115,11 @@ class NotificationService {
       await prefs.setStringList(_clearedIdsPrefKey(uid), _clearedNotificationIds.toList());
       await prefs.setStringList(_readIdsPrefKey(uid), _readNotificationIds.toList());
 
-      // 3. Update remote Firestore document cleanly
+      // 3. Update remote Firestore document cleanly (skip shared 'guest' sentinel)
+      if (uid.isEmpty || uid == 'guest') {
+        _seenNotificationIds.remove(id);
+        return;
+      }
       try {
         final docRef = _firestore.collection('notifications').doc(id);
         final doc = await docRef.get();
@@ -851,5 +1156,7 @@ class NotificationService {
   static void dispose() {
     _liveNotificationsSub?.cancel();
     _authSubscription?.cancel();
+    _fcmOnMessageSub?.cancel();
+    _fcmOnMessageOpenedSub?.cancel();
   }
 }

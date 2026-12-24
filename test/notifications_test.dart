@@ -1,6 +1,8 @@
 import 'package:flutter_local_notifications/flutter_local_notifications.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:islamic_app/main.dart';
+import 'package:islamic_app/services/admin_service.dart';
+import 'package:islamic_app/services/fcm_v1_service.dart';
 import 'package:islamic_app/services/notification_service.dart';
 
 void main() {
@@ -246,6 +248,90 @@ void main() {
         NotificationService.isDuplicateNotification('other_doc_1122', 'New Durood Goal', 'Keep reciting!'),
         isFalse,
         reason: 'Distinct notification should be allowed',
+      );
+    });
+
+    test('Empty and placeholder-only notifications are rejected', () {
+      expect(NotificationService.isValidNotificationContent('', ''), isFalse);
+      expect(NotificationService.isValidNotificationContent('   ', '   '), isFalse);
+      expect(NotificationService.isValidNotificationContent('NOOR E SUNNAT', ''), isFalse);
+      expect(NotificationService.isValidNotificationContent('NOOR E SUNNAT Notification', ''), isFalse);
+      expect(NotificationService.isValidNotificationContent('Notification', '   '), isFalse);
+      expect(NotificationService.isValidNotificationContent('Daily Reminder', 'Send Salawat today!'), isTrue);
+      expect(NotificationService.isValidNotificationContent('NOOR E SUNNAT', 'Real body content'), isTrue);
+    });
+
+    test('FCM v1 payloads set Android tag and APNs collapse-id for OS deduplication', () {
+      final broadcast = FcmV1Service.buildBroadcastPayload(
+        title: 'Broadcast Title',
+        body: 'Broadcast Body',
+        id: 'notif_doc_abc',
+        type: 'daily_reminder',
+      );
+      final bMsg = broadcast['message'] as Map<String, dynamic>;
+      expect((bMsg['android'] as Map)['notification']['tag'], equals('notif_doc_abc'));
+      expect((bMsg['apns'] as Map)['headers']['apns-collapse-id'], equals('notif_doc_abc'));
+      expect((bMsg['data'] as Map)['id'], equals('notif_doc_abc'));
+
+      final token = FcmV1Service.buildTokenPayload(
+        fcmToken: 'device_token_123',
+        title: 'Question Answered',
+        body: 'Your answer is ready',
+        questionId: 'q_42',
+      );
+      final tMsg = token['message'] as Map<String, dynamic>;
+      expect((tMsg['android'] as Map)['notification']['tag'], equals('q_q_42'));
+      expect((tMsg['apns'] as Map)['headers']['apns-collapse-id'], equals('q_q_42'));
+    });
+
+    test('FcmV1Service rejects empty title or body without dispatching', () async {
+      expect(await FcmV1Service.sendBroadcast(title: '', body: 'Body'), isFalse);
+      expect(await FcmV1Service.sendBroadcast(title: 'Title', body: '   '), isFalse);
+      expect(await FcmV1Service.sendToToken(fcmToken: 'tok', title: '', body: 'Body'), isFalse);
+      expect(await FcmV1Service.sendToToken(fcmToken: 'tok', title: 'Title', body: ''), isFalse);
+    });
+
+    test('AdminService outgoing guard blocks empty and rapid duplicate notifications', () {
+      AdminService.clearOutgoingNotificationCache();
+
+      expect(
+        AdminService.shouldAllowOutgoingNotification(
+          target: 'all_users',
+          type: 'broadcast',
+          title: '',
+          body: 'Hello',
+        ),
+        isFalse,
+      );
+      expect(
+        AdminService.shouldAllowOutgoingNotification(
+          target: 'all_users',
+          type: 'daily_reminder',
+          title: 'Salawat Reminder',
+          body: 'Send Salawat today',
+        ),
+        isTrue,
+      );
+      // Same notification sent rapidly (double-click) must be suppressed
+      expect(
+        AdminService.shouldAllowOutgoingNotification(
+          target: 'all_users',
+          type: 'daily_reminder',
+          title: 'Salawat Reminder',
+          body: 'Send Salawat today',
+        ),
+        isFalse,
+      );
+      // Distinct notification must be allowed
+      expect(
+        AdminService.shouldAllowOutgoingNotification(
+          target: 'all_users',
+          type: 'event_announcement',
+          title: 'New Event',
+          body: 'Tonight at 8 PM',
+          eventId: 'evt_1',
+        ),
+        isTrue,
       );
     });
   });

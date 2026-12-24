@@ -50,6 +50,9 @@ class IslamicDateHelper {
             if (val is num) return val.toInt().clamp(-2, 2);
           }
           return 0;
+        })
+        .handleError((e) {
+          if (kDebugMode) print('IslamicDateHelper.hijriOffsetStream error: $e');
         });
   }
 
@@ -108,8 +111,9 @@ class IslamicDateHelper {
     int? dayOffset,
   }) {
     final baseDate = gregorianDate ?? DateTime.now();
-    final offset = dayOffset ?? 0;
-    final effectiveDate = baseDate.add(Duration(days: offset));
+    final offset = (dayOffset ?? 0).clamp(-2, 2);
+    // Use UTC calendar constructor to avoid DST shifting midnight across day boundaries.
+    final effectiveDate = DateTime.utc(baseDate.year, baseDate.month, baseDate.day + offset);
     return calculateOfflineHijriDate(effectiveDate);
   }
 

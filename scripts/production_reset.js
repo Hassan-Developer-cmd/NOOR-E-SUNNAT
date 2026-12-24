@@ -43,8 +43,29 @@ if (!admin.apps.length) {
 const db = admin.firestore();
 
 async function runProductionReset() {
+  const args = process.argv.slice(2);
+  const confirmed = args.includes('--confirm-production-reset');
+  const projectId = serviceAccount.project_id || '';
+
+  if (projectId !== 'islamic-app-ed1ed') {
+    console.error(`Refusing to run: unexpected project_id "${projectId}".`);
+    process.exit(1);
+  }
+
+  if (!confirmed) {
+    console.log('====================================================');
+    console.log('DRY RUN / SAFETY GUARD ACTIVE');
+    console.log('Target project:', projectId);
+    console.log('No documents were modified.');
+    console.log('To execute this destructive reset, re-run with:');
+    console.log('  node scripts/production_reset.js --confirm-production-reset');
+    console.log('====================================================');
+    return;
+  }
+
   console.log('====================================================');
-  console.log('🚀 STARTING CRITICAL PRODUCTION ZERO RESET');
+  console.log('STARTING CRITICAL PRODUCTION ZERO RESET');
+  console.log('Target project:', projectId);
   console.log('====================================================');
 
   const todayStr = new Date().toISOString().split('T')[0];

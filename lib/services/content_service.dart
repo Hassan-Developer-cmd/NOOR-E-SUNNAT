@@ -58,7 +58,15 @@ class ContentService {
     isTopicOfTheDay: true,
   );
 
-  /// Live stream of all Daily Hadiths (newest first).
+  static DateTime _effectiveTimestamp(DailyContentModel item) {
+    return item.updatedAt ??
+        item.createdAt ??
+        item.scheduledDate ??
+        DateTime.fromMillisecondsSinceEpoch(0);
+  }
+
+  /// Live stream of active Daily Hadiths (most recently updated/created first).
+  /// Returns an empty list when all Hadiths have been deleted in Firestore.
   static Stream<List<DailyContentModel>> get dailyHadithsStream {
     return _firestore
         .collection('daily_content')
@@ -66,23 +74,19 @@ class ContentService {
         .map((snap) {
       final items = snap.docs
           .map((doc) => DailyContentModel.fromMap(doc.id, doc.data()))
-          .where((d) => d.isHadith)
+          .where((d) => d.isHadith && d.isActive)
           .toList();
 
-      items.sort((a, b) {
-        final aTime = a.createdAt ?? a.scheduledDate ?? DateTime.fromMillisecondsSinceEpoch(0);
-        final bTime = b.createdAt ?? b.scheduledDate ?? DateTime.fromMillisecondsSinceEpoch(0);
-        return bTime.compareTo(aTime);
-      });
-
-      return items.isNotEmpty ? items : [defaultHadith];
+      items.sort((a, b) => _effectiveTimestamp(b).compareTo(_effectiveTimestamp(a)));
+      return items;
     }).handleError((e) {
       if (kDebugMode) print('ContentService.dailyHadithsStream error: $e');
-      return [defaultHadith];
+      return <DailyContentModel>[];
     });
   }
 
-  /// Live stream of all Daily Ayats (newest first).
+  /// Live stream of active Daily Ayats (most recently updated/created first).
+  /// Returns an empty list when all Ayats have been deleted in Firestore.
   static Stream<List<DailyContentModel>> get dailyAyatsStream {
     return _firestore
         .collection('daily_content')
@@ -90,23 +94,19 @@ class ContentService {
         .map((snap) {
       final items = snap.docs
           .map((doc) => DailyContentModel.fromMap(doc.id, doc.data()))
-          .where((d) => d.isAyat)
+          .where((d) => d.isAyat && d.isActive)
           .toList();
 
-      items.sort((a, b) {
-        final aTime = a.createdAt ?? a.scheduledDate ?? DateTime.fromMillisecondsSinceEpoch(0);
-        final bTime = b.createdAt ?? b.scheduledDate ?? DateTime.fromMillisecondsSinceEpoch(0);
-        return bTime.compareTo(aTime);
-      });
-
-      return items.isNotEmpty ? items : [defaultAyat];
+      items.sort((a, b) => _effectiveTimestamp(b).compareTo(_effectiveTimestamp(a)));
+      return items;
     }).handleError((e) {
       if (kDebugMode) print('ContentService.dailyAyatsStream error: $e');
-      return [defaultAyat];
+      return <DailyContentModel>[];
     });
   }
 
-  /// Live stream of all Topic of the Day entries (newest first).
+  /// Live stream of active Topic of the Day entries.
+  /// Explicit 'topicOfTheDay' entries always take priority over Hadith/Ayat docs flagged with is_topic_of_the_day.
   static Stream<List<DailyContentModel>> get topicsOfTheDayStream {
     return _firestore
         .collection('daily_content')
@@ -114,20 +114,19 @@ class ContentService {
         .map((snap) {
       final items = snap.docs
           .map((doc) => DailyContentModel.fromMap(doc.id, doc.data()))
-          .where((d) => d.isTopicOfTheDay)
+          .where((d) => d.isTopicOfTheDay && d.isActive)
           .toList();
 
       items.sort((a, b) {
-        final aTime = a.createdAt ?? a.scheduledDate ?? DateTime.fromMillisecondsSinceEpoch(0);
-        final bTime = b.createdAt ?? b.scheduledDate ?? DateTime.fromMillisecondsSinceEpoch(0);
-        return bTime.compareTo(aTime);
+        if (a.isExplicitTopicType != b.isExplicitTopicType) {
+          return a.isExplicitTopicType ? -1 : 1;
+        }
+        return _effectiveTimestamp(b).compareTo(_effectiveTimestamp(a));
       });
-
-      if (items.isNotEmpty) return items;
-      return [defaultTopicOfTheDay, defaultHadith, defaultAyat];
+      return items;
     }).handleError((e) {
       if (kDebugMode) print('ContentService.topicsOfTheDayStream error: $e');
-      return [defaultTopicOfTheDay, defaultHadith, defaultAyat];
+      return <DailyContentModel>[];
     });
   }
 
@@ -137,28 +136,29 @@ class ContentService {
         .collection('daily_content')
         .snapshots()
         .map((snap) {
-      if (snap.docs.isNotEmpty) {
-        // Priority 1: Topic of the day
-        final topicDoc = snap.docs.where((d) => d.data()['is_topic_of_the_day'] == true && (d.data()['is_active'] as bool? ?? true)).firstOrNull;
-        if (topicDoc != null) {
-          return DailyContentModel.fromMap(topicDoc.id, topicDoc.data());
+      final items = snap.docs
+          .map((doc) => DailyContentModel.fromMap(doc.id, doc.data()))
+          .where((d) => d.isActive)
+          .toList();
+      if (items.isEmpty) return null;
+
+      items.sort((a, b) {
+        if (a.isExplicitTopicType != b.isExplicitTopicType) {
+          return a.isExplicitTopicType ? -1 : 1;
         }
-        // Priority 2: is_active == true
-        final activeDoc = snap.docs.where((d) => d.data()['is_active'] == true).firstOrNull;
-        if (activeDoc != null) {
-          return DailyContentModel.fromMap(activeDoc.id, activeDoc.data());
+        if (a.isTopicOfTheDay != b.isTopicOfTheDay) {
+          return a.isTopicOfTheDay ? -1 : 1;
         }
-        // Fallback: newest document
-        return DailyContentModel.fromMap(snap.docs.first.id, snap.docs.first.data());
-      }
-      return defaultHadith;
+        return _effectiveTimestamp(b).compareTo(_effectiveTimestamp(a));
+      });
+      return items.first;
     }).handleError((e) {
       if (kDebugMode) print('ContentService.dailyContentStream error: $e');
-      return defaultHadith;
+      return null;
     });
   }
 
-  /// Live stream of all historical Daily Hadith & Ayat documents (Archive).
+  /// Live stream of all historical Daily Hadith, Ayat & Topic documents (Archive).
   static Stream<List<DailyContentModel>> get allDailyContentHistoryStream {
     return _firestore
         .collection('daily_content')
@@ -167,15 +167,11 @@ class ContentService {
       final list = snap.docs
           .map((doc) => DailyContentModel.fromMap(doc.id, doc.data()))
           .toList();
-      list.sort((a, b) {
-        final aTime = a.createdAt ?? a.scheduledDate ?? DateTime.fromMillisecondsSinceEpoch(0);
-        final bTime = b.createdAt ?? b.scheduledDate ?? DateTime.fromMillisecondsSinceEpoch(0);
-        return bTime.compareTo(aTime); // newest first
-      });
-      return list.isNotEmpty ? list : [defaultHadith, defaultAyat];
+      list.sort((a, b) => _effectiveTimestamp(b).compareTo(_effectiveTimestamp(a)));
+      return list;
     }).handleError((e) {
       if (kDebugMode) print('ContentService.allDailyContentHistoryStream error: $e');
-      return [defaultHadith, defaultAyat];
+      return <DailyContentModel>[];
     });
   }
 

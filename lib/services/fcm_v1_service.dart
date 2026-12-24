@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 import 'package:cloud_firestore/cloud_firestore.dart';
@@ -129,35 +130,53 @@ class FcmV1Service {
     String? eventId,
     String? questionId,
   }) {
-    final cleanTopic = topic.replaceAll('/topics/', '');
+    final cleanTopic = topic.replaceAll('/topics/', '').trim();
+    final cleanTitle = title.trim();
+    final cleanBody = body.trim();
+    final rawCollapseId = (id != null && id.trim().isNotEmpty)
+        ? id.trim()
+        : ((questionId != null && questionId.trim().isNotEmpty)
+            ? 'q_${questionId.trim()}'
+            : '');
+    final collapseId = rawCollapseId.length > 64
+        ? rawCollapseId.substring(0, 64)
+        : rawCollapseId;
+
+    final androidNotification = <String, dynamic>{
+      'channel_id': 'high_importance_channel',
+      'sound': 'default',
+      'default_sound': true,
+      'default_vibrate_timings': true,
+      'notification_priority': 'PRIORITY_MAX',
+      if (collapseId.isNotEmpty) 'tag': collapseId,
+    };
+
     return {
       'message': {
         'topic': cleanTopic,
         'notification': {
-          'title': title.trim(),
-          'body': body.trim(),
+          'title': cleanTitle,
+          'body': cleanBody,
         },
         'data': {
           'click_action': 'FLUTTER_NOTIFICATION_CLICK',
           'type': type,
-          'title': title.trim(),
-          'body': body.trim(),
+          'title': cleanTitle,
+          'body': cleanBody,
           'route': route ?? '/home',
-          'id': id ?? '',
+          'id': collapseId,
           'eventId': eventId ?? '',
           'questionId': questionId ?? '',
         },
         'android': {
           'priority': 'HIGH',
-          'notification': {
-            'channel_id': 'high_importance_channel',
-            'sound': 'default',
-            'default_sound': true,
-            'default_vibrate_timings': true,
-            'notification_priority': 'PRIORITY_MAX',
-          },
+          'notification': androidNotification,
         },
         'apns': {
+          if (collapseId.isNotEmpty)
+            'headers': {
+              'apns-collapse-id': collapseId,
+            },
           'payload': {
             'aps': {
               'sound': 'default',
@@ -179,33 +198,51 @@ class FcmV1Service {
     String? route,
     String? questionId,
   }) {
+    final cleanTitle = title.trim();
+    final cleanBody = body.trim();
+    final rawCollapseId = (id != null && id.trim().isNotEmpty)
+        ? id.trim()
+        : ((questionId != null && questionId.trim().isNotEmpty)
+            ? 'q_${questionId.trim()}'
+            : '');
+    final collapseId = rawCollapseId.length > 64
+        ? rawCollapseId.substring(0, 64)
+        : rawCollapseId;
+
+    final androidNotification = <String, dynamic>{
+      'channel_id': 'high_importance_channel',
+      'sound': 'default',
+      'default_sound': true,
+      'default_vibrate_timings': true,
+      'notification_priority': 'PRIORITY_MAX',
+      if (collapseId.isNotEmpty) 'tag': collapseId,
+    };
+
     return {
       'message': {
         'token': fcmToken.trim(),
         'notification': {
-          'title': title.trim(),
-          'body': body.trim(),
+          'title': cleanTitle,
+          'body': cleanBody,
         },
         'data': {
           'click_action': 'FLUTTER_NOTIFICATION_CLICK',
           'type': type,
-          'title': title.trim(),
-          'body': body.trim(),
+          'title': cleanTitle,
+          'body': cleanBody,
           'route': route ?? '/qna',
-          'id': id ?? '',
+          'id': collapseId,
           'questionId': questionId ?? '',
         },
         'android': {
           'priority': 'HIGH',
-          'notification': {
-            'channel_id': 'high_importance_channel',
-            'sound': 'default',
-            'default_sound': true,
-            'default_vibrate_timings': true,
-            'notification_priority': 'PRIORITY_MAX',
-          },
+          'notification': androidNotification,
         },
         'apns': {
+          if (collapseId.isNotEmpty)
+            'headers': {
+              'apns-collapse-id': collapseId,
+            },
           'payload': {
             'aps': {
               'sound': 'default',
@@ -217,8 +254,127 @@ class FcmV1Service {
     };
   }
 
-  /// Sends a broadcast push notification to a topic (default: "all_users") via FCM v1 REST API
-  /// with automatic fallback to Cloud Function HTTP proxy (for browser CORS handling).
+  static const Duration _httpTimeout = Duration(seconds: 15);
+
+  /// Dispatches a prepared FCM v1 payload exactly once, only falling back when
+  /// Google definitely did NOT accept the message (never retrying ambiguous timeouts/5xx).
+  static Future<bool> _dispatchPayloadOnce({
+    required Map<String, dynamic> payload,
+    required Map<String, dynamic> proxyBody,
+    required String logLabel,
+  }) async {
+    bool shouldTryProxy = false;
+
+    // 1. Direct FCM v1 HTTP Dispatch via Google Authenticated Client
+    AuthClient? client;
+    try {
+      final credsMap = await getServiceAccountCredentials();
+      final credentials = ServiceAccountCredentials.fromJson(credsMap);
+      final scopes = ['https://www.googleapis.com/auth/firebase.messaging'];
+      client = await clientViaServiceAccount(credentials, scopes);
+      final response = await client
+          .post(
+            Uri.parse(fcmV1Endpoint),
+            headers: {
+              'Content-Type': 'application/json; charset=UTF-8',
+            },
+            body: jsonEncode(payload),
+          )
+          .timeout(_httpTimeout);
+
+      if (kDebugMode) {
+        print('$logLabel status: ${response.statusCode} response: ${response.body}');
+      }
+
+      if (response.statusCode == 200) {
+        return true;
+      }
+      // Do NOT retry on ambiguous 5xx server responses — FCM may have already accepted the push.
+      if (response.statusCode >= 500) {
+        return false;
+      }
+      // Only fall back to bearer/proxy for auth failures.
+      if (response.statusCode != 401 && response.statusCode != 403) {
+        return false;
+      }
+      shouldTryProxy = true;
+    } on TimeoutException catch (e) {
+      if (kDebugMode) print('$logLabel timeout (no retry to avoid duplicate push): $e');
+      return false;
+    } catch (e) {
+      if (kDebugMode) print('$logLabel auth client note: $e');
+      // Only fall back on Web (where CORS/auth client can fail before HTTP reaches Google).
+      // On mobile/IO, avoid retrying ambiguous transport errors that could double-deliver.
+      if (!kIsWeb) return false;
+      shouldTryProxy = true;
+    } finally {
+      client?.close();
+    }
+
+    // 2. Fallback: Direct FCM v1 HTTP POST using cached Bearer token
+    if (shouldTryProxy) {
+      try {
+        final token = await getOAuth2AccessToken();
+        if (token != null) {
+          final response = await http
+              .post(
+                Uri.parse(fcmV1Endpoint),
+                headers: {
+                  'Authorization': 'Bearer $token',
+                  'Content-Type': 'application/json; charset=UTF-8',
+                },
+                body: jsonEncode(payload),
+              )
+              .timeout(_httpTimeout);
+
+          if (kDebugMode) {
+            print('$logLabel bearer status: ${response.statusCode} response: ${response.body}');
+          }
+
+          if (response.statusCode == 200) {
+            return true;
+          }
+          if (response.statusCode >= 500 || (response.statusCode != 401 && response.statusCode != 403)) {
+            return false;
+          }
+        }
+      } on TimeoutException catch (e) {
+        if (kDebugMode) print('$logLabel bearer timeout (no retry to avoid duplicate push): $e');
+        return false;
+      } catch (e) {
+        if (kDebugMode) print('$logLabel direct bearer note: $e');
+      }
+    }
+
+    // 3. Last-resort fallback to Cloud Function HTTP Proxy (CORS-enabled for Web browsers)
+    try {
+      final proxyResponse = await http
+          .post(
+            Uri.parse(cloudFunctionProxyEndpoint),
+            headers: {
+              'Content-Type': 'application/json; charset=UTF-8',
+            },
+            body: jsonEncode(proxyBody),
+          )
+          .timeout(_httpTimeout);
+
+      if (kDebugMode) {
+        print('$logLabel proxy status: ${proxyResponse.statusCode} response: ${proxyResponse.body}');
+      }
+
+      if (proxyResponse.statusCode == 200) {
+        return true;
+      }
+    } catch (proxyError) {
+      if (kDebugMode) {
+        print('$logLabel proxy note: $proxyError');
+      }
+    }
+
+    return false;
+  }
+
+  /// Sends a broadcast push notification to a topic (default: "all_users") via FCM v1 REST API.
   static Future<bool> sendBroadcast({
     required String title,
     required String body,
@@ -229,10 +385,19 @@ class FcmV1Service {
     String? eventId,
     String? questionId,
   }) async {
-    final cleanTopic = topic.replaceAll('/topics/', '');
+    final cleanTitle = title.trim();
+    final cleanBody = body.trim();
+    if (cleanTitle.isEmpty || cleanBody.isEmpty) {
+      if (kDebugMode) print('FcmV1Service.sendBroadcast skipped: empty title or body.');
+      return false;
+    }
+
+    final cleanTopic = topic.replaceAll('/topics/', '').trim();
+    if (cleanTopic.isEmpty) return false;
+
     final payload = buildBroadcastPayload(
-      title: title,
-      body: body,
+      title: cleanTitle,
+      body: cleanBody,
       topic: cleanTopic,
       type: type,
       id: id,
@@ -241,100 +406,23 @@ class FcmV1Service {
       questionId: questionId,
     );
 
-    // 1. Direct FCM v1 HTTP Dispatch via Google Authenticated Client
-    try {
-      final credsMap = await getServiceAccountCredentials();
-      final credentials = ServiceAccountCredentials.fromJson(credsMap);
-      final scopes = ['https://www.googleapis.com/auth/firebase.messaging'];
-      final client = await clientViaServiceAccount(credentials, scopes);
-      final response = await client.post(
-        Uri.parse(fcmV1Endpoint),
-        headers: {
-          'Content-Type': 'application/json; charset=UTF-8',
-        },
-        body: jsonEncode(payload),
-      );
-      client.close();
-
-      if (kDebugMode) {
-        print(
-          'FcmV1Service.sendBroadcast status: ${response.statusCode} response: ${response.body}',
-        );
-      }
-
-      if (response.statusCode == 200) {
-        return true;
-      }
-    } catch (e) {
-      if (kDebugMode) print('FcmV1Service.sendBroadcast auth client note: $e');
-    }
-
-    // 2. Fallback: Direct FCM v1 HTTP POST using Bearer token
-    try {
-      final token = await getOAuth2AccessToken();
-      if (token != null) {
-        final response = await http.post(
-          Uri.parse(fcmV1Endpoint),
-          headers: {
-            'Authorization': 'Bearer $token',
-            'Content-Type': 'application/json; charset=UTF-8',
-          },
-          body: jsonEncode(payload),
-        );
-
-        if (kDebugMode) {
-          print(
-            'FcmV1Service.sendBroadcast bearer status: ${response.statusCode} response: ${response.body}',
-          );
-        }
-
-        if (response.statusCode == 200) {
-          return true;
-        }
-      }
-    } catch (e) {
-      if (kDebugMode) print('FcmV1Service.sendBroadcast direct bearer note: $e');
-    }
-
-    // 3. Fallback to Cloud Function HTTP Proxy (CORS-enabled for Web browsers)
-    try {
-      final proxyResponse = await http.post(
-        Uri.parse(cloudFunctionProxyEndpoint),
-        headers: {
-          'Content-Type': 'application/json; charset=UTF-8',
-        },
-        body: jsonEncode({
-          'title': title.trim(),
-          'body': body.trim(),
-          'target': cleanTopic,
-          'type': type,
-          'route': route ?? '/home',
-          'id': id ?? '',
-          'eventId': eventId ?? '',
-          'questionId': questionId ?? '',
-        }),
-      );
-
-      if (kDebugMode) {
-        print(
-          'FcmV1Service CloudFunction proxy status: ${proxyResponse.statusCode} response: ${proxyResponse.body}',
-        );
-      }
-
-      if (proxyResponse.statusCode == 200) {
-        return true;
-      }
-    } catch (proxyError) {
-      if (kDebugMode) {
-        print('FcmV1Service CloudFunction proxy note: $proxyError');
-      }
-    }
-
-    return false;
+    return _dispatchPayloadOnce(
+      payload: payload,
+      proxyBody: {
+        'title': cleanTitle,
+        'body': cleanBody,
+        'target': cleanTopic,
+        'type': type,
+        'route': route ?? '/home',
+        'id': id ?? '',
+        'eventId': eventId ?? '',
+        'questionId': questionId ?? '',
+      },
+      logLabel: 'FcmV1Service.sendBroadcast',
+    );
   }
 
-  /// Sends a targeted 1-to-1 push notification directly to a specific device FCM token via FCM v1 REST API
-  /// with automatic fallback to Cloud Function HTTP proxy.
+  /// Sends a targeted 1-to-1 push notification directly to a specific device FCM token via FCM v1 REST API.
   static Future<bool> sendToToken({
     required String fcmToken,
     required String title,
@@ -344,105 +432,37 @@ class FcmV1Service {
     String? route,
     String? questionId,
   }) async {
+    final cleanToken = fcmToken.trim();
+    final cleanTitle = title.trim();
+    final cleanBody = body.trim();
+    if (cleanToken.isEmpty || cleanTitle.isEmpty || cleanBody.isEmpty) {
+      if (kDebugMode) print('FcmV1Service.sendToToken skipped: empty token, title, or body.');
+      return false;
+    }
+
     final payload = buildTokenPayload(
-      fcmToken: fcmToken,
-      title: title,
-      body: body,
+      fcmToken: cleanToken,
+      title: cleanTitle,
+      body: cleanBody,
       type: type,
       id: id,
       route: route,
       questionId: questionId,
     );
 
-    // 1. Direct FCM v1 HTTP Dispatch via Google Authenticated Client
-    try {
-      final credsMap = await getServiceAccountCredentials();
-      final credentials = ServiceAccountCredentials.fromJson(credsMap);
-      final scopes = ['https://www.googleapis.com/auth/firebase.messaging'];
-      final client = await clientViaServiceAccount(credentials, scopes);
-      final response = await client.post(
-        Uri.parse(fcmV1Endpoint),
-        headers: {
-          'Content-Type': 'application/json; charset=UTF-8',
-        },
-        body: jsonEncode(payload),
-      );
-      client.close();
-
-      if (kDebugMode) {
-        print(
-          'FcmV1Service.sendToToken status: ${response.statusCode} response: ${response.body}',
-        );
-      }
-
-      if (response.statusCode == 200) {
-        return true;
-      }
-    } catch (e) {
-      if (kDebugMode) print('FcmV1Service.sendToToken auth client note: $e');
-    }
-
-    // 2. Fallback: Direct FCM v1 HTTP POST using Bearer token
-    try {
-      final token = await getOAuth2AccessToken();
-      if (token != null) {
-        final response = await http.post(
-          Uri.parse(fcmV1Endpoint),
-          headers: {
-            'Authorization': 'Bearer $token',
-            'Content-Type': 'application/json; charset=UTF-8',
-          },
-          body: jsonEncode(payload),
-        );
-
-        if (kDebugMode) {
-          print(
-            'FcmV1Service.sendToToken bearer status: ${response.statusCode} response: ${response.body}',
-          );
-        }
-
-        if (response.statusCode == 200) {
-          return true;
-        }
-      }
-    } catch (e) {
-      if (kDebugMode) print('FcmV1Service.sendToToken direct bearer note: $e');
-    }
-
-    // 3. Fallback to Cloud Function HTTP Proxy
-    try {
-      final proxyResponse = await http.post(
-        Uri.parse(cloudFunctionProxyEndpoint),
-        headers: {
-          'Content-Type': 'application/json; charset=UTF-8',
-        },
-        body: jsonEncode({
-          'fcmToken': fcmToken.trim(),
-          'title': title.trim(),
-          'body': body.trim(),
-          'type': type,
-          'route': route ?? '/qna',
-          'id': id ?? '',
-          'questionId': questionId ?? '',
-        }),
-      );
-
-      if (kDebugMode) {
-        print(
-          'FcmV1Service.sendToToken proxy status: ${proxyResponse.statusCode} response: ${proxyResponse.body}',
-        );
-      }
-
-      if (proxyResponse.statusCode == 200) {
-        return true;
-      }
-    } catch (proxyError) {
-      if (kDebugMode) {
-        print('FcmV1Service.sendToToken proxy note: $proxyError');
-      }
-    }
-
-    return false;
+    return _dispatchPayloadOnce(
+      payload: payload,
+      proxyBody: {
+        'fcmToken': cleanToken,
+        'title': cleanTitle,
+        'body': cleanBody,
+        'type': type,
+        'route': route ?? '/qna',
+        'id': id ?? '',
+        'questionId': questionId ?? '',
+      },
+      logLabel: 'FcmV1Service.sendToToken',
+    );
   }
 }
 
